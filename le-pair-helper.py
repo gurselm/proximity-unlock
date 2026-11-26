@@ -204,19 +204,9 @@ def has_le_bond(bus, mac):
     return "org.bluez.Bearer.LE1" in intro
 
 
-def main():
-    args = sys.argv[1:]
-    watch = "--watch" in args
-    args = [a for a in args if a != "--watch"]
-    timeout = int(args[0]) if args else 180
-    mac = None
-    try:
-        for line in open("/etc/proximity-login.conf"):
-            if line.strip().startswith("device"):
-                mac = line.split("=", 1)[1].strip().upper()
-    except OSError:
-        pass
-
+def pair(mac=None, watch=False, timeout=180):
+    """Advertise until the iPhone (mac) gets an LE bond, or (watch=True) until a
+    new device bonds. Returns the bonded address, or None on timeout/error."""
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
     loop = GLib.MainLoop()
@@ -245,11 +235,11 @@ def main():
         f"Advertising as a {'heart-rate strap' if watch else 'keyboard'}.\n" + howto),
         error_handler=fail)
 
-    state = {"t": 0}
+    state = {"t": 0, "result": None}
     asked = set()
-    agentm = None
+    agentm = agent = None
     if watch:
-        JustWorksAgent(bus, asked)
+        agent = JustWorksAgent(bus, asked)
         agentm = dbus.Interface(bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.AgentManager1")
         try:
             agentm.RegisterAgent(AGENT, "NoInputNoOutput")
@@ -278,21 +268,22 @@ def main():
                                      asked.discard(path)),
             timeout=60)
 
-    bus.add_signal_receiver(on_props, dbus_interface=DBUS_PROP, signal_name="PropertiesChanged",
-                            path_keyword="path")
+    match = bus.add_signal_receiver(on_props, dbus_interface=DBUS_PROP,
+                                    signal_name="PropertiesChanged", path_keyword="path")
 
     def tick():
         state["t"] += 2
         if watch:
             new = {a: v for a, v in bonded_le_devices(bus).items() if a not in before}
             if new:
-                for a, (atype, name) in new.items():
-                    print(f"Done: {name or 'device'} bonded over LE as {a} ({atype} address).\n"
-                          f"Use this address as watch_device in /etc/proximity-login.conf.")
+                a, (atype, name) = next(iter(new.items()))
+                print(f"Done: {name or 'device'} bonded over LE as {a} ({atype} address).")
+                state["result"] = a
                 loop.quit()
                 return False
         elif mac and has_le_bond(bus, mac):
             print(f"Done: {mac} now has an LE bond (IRK stored).")
+            state["result"] = mac
             loop.quit()
             return False
         if state["t"] >= timeout:
@@ -312,7 +303,33 @@ def main():
             f()
         except dbus.exceptions.DBusException:
             pass
+    # Unexport our D-Bus objects so pair() can run again in the same process.
+    match.remove()
+    for obj in [app, adv, app.svc_obj, *app.chrcs] + ([agent] if agent else []):
+        try:
+            obj.remove_from_connection()
+        except (LookupError, ValueError):
+            pass
     print("Stopped advertising.")
+    return state["result"]
+
+
+def main():
+    args = sys.argv[1:]
+    watch = "--watch" in args
+    args = [a for a in args if a != "--watch"]
+    timeout = int(args[0]) if args else 180
+    mac = None
+    try:
+        for line in open("/etc/proximity-login.conf"):
+            if line.strip().startswith("device"):
+                mac = line.split("=", 1)[1].strip().upper()
+    except OSError:
+        pass
+    result = pair(mac, watch, timeout)
+    if result and watch:
+        print(f"Use {result} as watch_device in /etc/proximity-login.conf.")
+    sys.exit(0 if result else 1)
 
 
 if __name__ == "__main__":

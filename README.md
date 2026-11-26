@@ -90,6 +90,26 @@ needs the password. Kill switches turn it off instantly.
 
 ## Install
 
+1. Pair your iPhone with the computer in the system Bluetooth settings (accept the
+   prompts on both sides).
+2. From the project folder, run the guided setup:
+   ```sh
+   ./proximity-setup
+   ```
+   It asks for your password (sudo), then walks you through everything:
+   - checks dependencies and Bluetooth, and finds your iPhone;
+   - checks the encrypted link (and explains how to fix an out-of-step pairing);
+   - gets the iPhone's identity key (tap the computer on the iPhone when asked);
+   - optionally bonds your Apple Watch (tap the computer under Health Devices);
+   - installs the service, and optionally the login-screen part;
+   - **calibrates automatically:** 25 s sitting at the desk, 25 s about 2 m away;
+   - asks you to lock and unlock once with your password, which turns it on.
+
+   Run it again any time to re-pair or add a watch. `./proximity-setup --recalibrate`
+   only redoes the measuring. `--no-calibrate` skips it; `--user NAME` sets the user.
+
+### Manual install
+
 1. **Pair the iPhone** over classic Bluetooth (system popups or `bluetoothctl`) and
    trust it. If the two sides get out of step ("Invalid exchange", "authentication
    failure"), forget the pairing on both, then pair again.

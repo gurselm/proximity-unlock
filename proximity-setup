@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Guided setup: finds the paired iPhone, gets its LE identity key, optionally
+bonds an Apple Watch, installs, calibrates the distance thresholds, and checks
+that it works. Run from the project folder:
+
+    ./proximity-setup [--user NAME] [--no-calibrate]
+    ./proximity-setup --recalibrate      (only measure and set the thresholds again)
+"""
+
+import importlib.util
+import os
+import re
+import select
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONF = "/etc/proximity-login.conf"
+LAST_PASSWORD_FILE = "/run/proximity-login/last-password"
+STATE_FILE = "/run/proximity-login/state"
+
+
+# ---------------------------------------------------------------- output
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def step(n, title):
+    say(f"\n\033[1m[{n}] {title}\033[0m")
+
+
+def ask(question, default=None):
+    hint = {True: " [Y/n] ", False: " [y/N] ", None: " "}[default]
+    while True:
+        try:
+            a = input(question + hint).strip().lower()
+        except EOFError:
+            a = ""
+        if not a and default is not None:
+            return default
+        if a in ("y", "yes"):
+            return True
+        if a in ("n", "no"):
+            return False
+
+
+def wait_enter(prompt="Press Enter to continue..."):
+    try:
+        input(prompt)
+    except EOFError:
+        pass
+
+
+SOUNDS = ["/usr/share/sounds/freedesktop/stereo/complete.oga",
+          "/usr/share/sounds/freedesktop/stereo/message.oga",
+          "/usr/share/sounds/ocean/stereo/completion-success.oga"]
+
+
+def beep(user=None):
+    """Play a short sound in the desktop user's audio session (setup runs as
+    root, which has no audio session of its own). Falls back to the bell."""
+    print("\a", end="", flush=True)
+    import pwd
+    user = user or os.environ.get("SUDO_USER") or ""
+    try:
+        uid = pwd.getpwnam(user).pw_uid if user else os.getuid()
+    except KeyError:
+        return
+    env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{uid}",
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{uid}/bus")
+    prefix = ["runuser", "-u", user, "--"] if os.geteuid() == 0 and user else []
+    sound = next((f for f in SOUNDS if os.path.exists(f)), None)
+    for cmd in (["canberra-gtk-play", "-i", "complete"],
+                ["pw-play", sound] if sound else None,
+                ["paplay", sound] if sound else None):
+        if cmd and shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(prefix + cmd, env=env, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                return
+            except OSError:
+                continue
+
+
+def fail(msg):
+    say(f"\n\033[31m{msg}\033[0m")
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------- pure logic (tested)
+
+def pick_devices(objects):
+    """From BlueZ managed objects ({path: {iface: props}}), return
+    (phones, watches): lists of (address, name). Phones: bonded over classic
+    Bluetooth with a phone icon. Watches: bonded over LE, named like a watch."""
+    phones, watches = {}, {}
+    for _path, ifaces in objects.items():
+        d = ifaces.get("org.bluez.Device1")
+        if not d or not d.get("Bonded"):
+            continue
+        addr, name = str(d.get("Address", "")), str(d.get("Alias") or d.get("Name") or "")
+        if d.get("Icon") == "phone" and "org.bluez.Bearer.BREDR1" in ifaces:
+            phones[addr] = name
+        elif "org.bluez.Bearer.LE1" in ifaces and "watch" in name.lower():
+            watches[addr] = name
+    return sorted(phones.items()), sorted(watches.items())
+
+
+def thresholds(desk, away, min_gap=6):
+    """Pick (near, away) thresholds in dBm from readings taken at the desk and
+    about 2 m away. Returns (near, away, None) or (None, None, problem)."""
+    if len(desk) < 3 or len(away) < 3:
+        return None, None, "too few readings (is the device close and switched on?)"
+    d, a = statistics.median(desk), statistics.median(away)
+    gap = d - a
+    if gap < min_gap:
+        return None, None, (f"the signal barely changed with distance (desk {d:.0f} dBm, "
+                            f"away {a:.0f} dBm)")
+    # Anchor on the desk reading, not on how far you walked: "near" sits 3-7 dB
+    # below the desk median, "away" a few dB further down (but above the
+    # away-distance median, so it does trigger there).
+    clamp = lambda x, lo, hi: max(lo, min(hi, x))
+    near = d - clamp(gap / 3, 3, 7)
+    # Most desk readings must pass: don't set "near" above the desk's 25th percentile.
+    q25 = sorted(desk)[len(desk) // 4]
+    near = min(near, q25 - 1)
+    away_thr = max(near - clamp(gap / 3, 3, 8), a + 2)
+    away_thr = min(away_thr, near - 3)
+    return round(near), round(away_thr), None
+
+
+def set_conf(text, key, value):
+    """Set `key = value` in an INI-style config text: replace an existing
+    (uncommented) line, or append one."""
+    line = f"{key} = {value}"
+    pat = re.compile(rf"^{re.escape(key)}\s*=.*$", re.M)
+    if pat.search(text):
+        return pat.sub(line, text, count=1)
+    return text.rstrip("\n") + f"\n{line}\n"
+
+
+# ---------------------------------------------------------------- system checks
+
+DEPS_HINT = {
+    "pacman": "sudo pacman -S --needed bluez bluez-utils python-dbus python-gobject",
+    "apt": "sudo apt install bluez python3-dbus python3-gi",
+    "dnf": "sudo dnf install bluez bluez-tools python3-dbus python3-gobject",
+}
+
+
+def check_system():
+    missing = []
+    for mod in ("dbus", "gi"):
+        if importlib.util.find_spec(mod) is None:
+            missing.append(f"Python module '{mod}'")
+    for tool in ("bluetoothctl", "btmgmt", "loginctl", "systemctl"):
+        if not shutil.which(tool):
+            missing.append(f"'{tool}'")
+    if missing:
+        pm = next((p for p in DEPS_HINT if shutil.which(p)), None)
+        fail("Missing: " + ", ".join(missing) + "\nInstall with:\n  "
+             + (DEPS_HINT[pm] if pm else " / ".join(DEPS_HINT.values())))
+    if subprocess.run(["systemctl", "is-active", "--quiet", "bluetooth"]).returncode != 0:
+        fail("The Bluetooth service isn't running. Start it with:\n  sudo systemctl enable --now bluetooth")
+    out = subprocess.run(["bluetoothctl", "show"], capture_output=True, text=True).stdout
+    if "Powered: yes" not in out:
+        fail("Bluetooth is switched off. Turn it on in the system settings, then run setup again.")
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, filename))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def bluez_objects():
+    import dbus
+    bus = dbus.SystemBus()
+    om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+    return om.GetManagedObjects()
+
+
+def choose(items, what):
+    if len(items) == 1:
+        addr, name = items[0]
+        return addr if ask(f"Use {name or 'this ' + what} ({addr})?", True) else None
+    for i, (addr, name) in enumerate(items, 1):
+        say(f"  {i}. {name}  ({addr})")
+    while True:
+        a = input(f"Which {what}? [1-{len(items)}] ").strip()
+        if a.isdigit() and 1 <= int(a) <= len(items):
+            return items[int(a) - 1][0]
+
+
+# ---------------------------------------------------------------- steps
+
+def find_phone(prox):
+    while True:
+        phones, _ = pick_devices(bluez_objects())
+        if phones:
+            mac = choose(phones, "iPhone")
+            if mac:
+                return mac
+        say("Pair your iPhone with this computer first:\n"
+            "  - on the computer: open the system Bluetooth settings and add a device;\n"
+            "  - on the iPhone: Settings > Bluetooth, tap this computer, and confirm the codes.\n"
+            "Accept the prompts on both, and allow it if the computer asks to trust the device.")
+        wait_enter("Press Enter once the iPhone shows as Connected...")
+
+
+def check_secure_link(prox, mac):
+    say("Checking the encrypted link to the iPhone...")
+    link = prox.SecureLink(mac, 1, prox.SEC_LEVELS["high"])
+    for _ in range(3):
+        if link.ensure():
+            link.close()
+            say("  OK: the iPhone proved its pairing key.")
+            return True
+        time.sleep(2)
+    err = link.last_error or "unknown error"
+    say(f"  Failed: {err}")
+    if "exchange" in err.lower() or "key" in err.lower() or "permission" in err.lower():
+        say("  The two sides' pairing is probably out of step. On the iPhone, open Settings >\n"
+            "  Bluetooth, tap (i) next to this computer and choose Forget This Device; remove\n"
+            "  the iPhone in the computer's Bluetooth settings too; then run setup again.")
+    return False
+
+
+def le_bond(helper, mac):
+    import dbus
+    bus = dbus.SystemBus()
+    if helper.has_le_bond(bus, mac):
+        say("  The iPhone's identity key is already stored.")
+        return True
+    say("The computer will now briefly appear on the iPhone as a keyboard. This lets the\n"
+        "iPhone share its identity key, so its changing Bluetooth addresses can be recognised.")
+    for attempt in (1, 2):
+        if helper.pair(mac, False, 180):
+            return True
+        if attempt == 1 and not ask("It didn't work. Try again? (If the iPhone said 'pairing\n"
+                                    "unsuccessful', just tap the computer again.)", True):
+            break
+    return False
+
+
+def watch_bond(helper):
+    _, watches = pick_devices(bluez_objects())
+    if watches:
+        mac = choose(watches, "watch")
+        if mac:
+            return mac
+    say("The computer will now appear on the watch as a heart-rate strap.\n"
+        "On the watch: Settings > Bluetooth, find this computer under Health Devices and tap it.\n"
+        "No code is needed. If the watch shows an old Mac name for this computer, tap it\n"
+        "anyway; if that fails, choose Forget Device on the watch and tap it again.")
+    for attempt in (1, 2):
+        mac = helper.pair(None, True, 240)
+        if mac:
+            return mac
+        if attempt == 1 and not ask("No watch bonded. Try again?", True):
+            break
+    return None
+
+
+def calibrate(prox, phone, watch):
+    """Measure the signal at the desk and ~2 m away. Returns
+    {"phone": (desk, away), "watch": (desk, away)} lists of dBm readings."""
+    disc = prox.DiscoveryKeeper()
+    if not disc.ensure():
+        say(f"  (Bluetooth scanning problem: {disc.error})")
+    ble = {"phone": prox.BleRssi(phone)}
+    if watch:
+        ble["watch"] = prox.BleRssi(watch)
+
+    def collect(seconds):
+        t0 = time.monotonic()
+        link = []
+        while time.monotonic() - t0 < seconds:
+            if watch:
+                r, _ = prox.read_rssi(watch, 1)
+                if r is not None and r not in (127, -127):
+                    link.append(r)
+            left = int(seconds - (time.monotonic() - t0))
+            print(f"\r  measuring... {left:2d}s ", end="", flush=True)
+            time.sleep(1)
+        print("\r" + " " * 30 + "\r", end="")
+        out = {k: [r for _, r in b.since(t0)] for k, b in ble.items()}
+        if watch:
+            out["watch"] += link
+        return out
+
+    carry = "your phone where you usually keep it" + (" and your watch on" if watch else "")
+    say(f"First, sit at the computer as you normally do, with {carry}.")
+    wait_enter("Press Enter, then stay put for about 25 seconds...")
+    desk = collect(25)
+    beep()
+    say("  Done.\n\nNext, walk about 2-3 metres away" + (", taking the phone AND the watch with you"
+        if watch else ", taking the phone with you") + ".")
+    wait_enter("Press Enter, then walk away within 5 seconds and wait there for the beep (about 30 s)...")
+    time.sleep(5)
+    away = collect(25)
+    beep()
+    say("  Done. You can come back.")
+    return {k: (desk[k], away[k]) for k in desk}
+
+
+def install(mac, watch, user, greeter):
+    cmd = ["sh", os.path.join(HERE, "install.sh"), mac, "--user", user]
+    if watch:
+        cmd += ["--watch", watch]
+    if not greeter:
+        cmd.append("--no-greeter")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("Installing failed:\n" + r.stdout + r.stderr)
+    for line in (r.stdout + r.stderr).splitlines():
+        if line.startswith("WARNING") or "PAM override" in line:
+            say("  " + line)
+
+
+def write_settings(values):
+    text = open(CONF).read()
+    for k, v in values.items():
+        text = set_conf(text, k, v)
+    tmp = CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONF)
+
+
+def wait_for_password(timeout=180):
+    try:
+        before = os.path.getmtime(LAST_PASSWORD_FILE)
+    except OSError:
+        before = None
+    say("Lock the screen now (Meta+L), then unlock it with your password.\n"
+        "Proximity stays off until you've used your password once. (Enter to skip.)")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        try:
+            if os.path.getmtime(LAST_PASSWORD_FILE) != before:
+                return True
+        except OSError:
+            pass
+        r, _, _ = select.select([sys.stdin], [], [], 1)
+        if r:
+            sys.stdin.readline()
+            return False
+    return False
+
+
+def state():
+    try:
+        return open(STATE_FILE).read().split()
+    except OSError:
+        return []
+
+
+# ---------------------------------------------------------------- main
+
+def conf_value(key):
+    try:
+        for line in open(CONF):
+            m = re.match(rf"\s*{re.escape(key)}\s*=\s*(\S*)", line)
+            if m:
+                return m.group(1) or None
+    except OSError:
+        pass
+    return None
+
+
+def calibrate_and_write(prox, phone, watch, settings):
+    cal = calibrate(prox, phone, watch)
+    for dev, prefix in (("phone", "ble"), ("watch", "watch")):
+        if dev not in cal:
+            continue
+        near, away, problem = thresholds(*cal[dev])
+        label = "iPhone" if dev == "phone" else "Watch"
+        if problem:
+            say(f"  {label}: {problem}. Keeping the current values; run "
+                "`./proximity-setup --recalibrate` to try again.")
+            continue
+        say(f"  {label}: unlock at {near} dBm or stronger, away below {away} dBm.")
+        settings[f"{prefix}_rssi_threshold"] = near
+        settings[f"{prefix}_away_threshold"] = away
+    write_settings(settings)
+    subprocess.run(["systemctl", "restart", "proximity-login"])
+
+
+def recalibrate():
+    phone, watch = conf_value("device"), conf_value("watch_device")
+    if not phone or not os.path.exists(CONF):
+        fail("Not installed yet: run ./proximity-setup first.")
+    check_system()
+    prox = load("proximityd", "proximityd.py")
+    say("\033[1mRecalibrating distance\033[0m"
+        + (f" for the iPhone and the watch" if watch else " for the iPhone"))
+    calibrate_and_write(prox, phone, watch, {})
+    say("\nDone. The service was restarted with the new thresholds.")
+
+
+def main():
+    args = sys.argv[1:]
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__)] + args)
+    user = os.environ.get("SUDO_USER", "")
+    if "--user" in args:
+        i = args.index("--user")
+        user = args[i + 1] if i + 1 < len(args) else ""
+    if not user or user == "root":
+        fail("Run this as your normal user (it uses sudo itself), or pass --user NAME.")
+    do_cal = "--no-calibrate" not in args
+    if "--recalibrate" in args:
+        return recalibrate()
+
+    say("\033[1mBluetooth proximity unlock: guided setup\033[0m\n"
+        f"For user '{user}'. Keep your iPhone (and Apple Watch, if you have one) nearby.")
+
+    step(1, "Checking the system")
+    check_system()
+    prox = load("proximityd", "proximityd.py")
+    helper = load("le_pair_helper", "le-pair-helper.py")
+    say("  OK")
+
+    step(2, "Finding your iPhone")
+    phone = find_phone(prox)
+    if not check_secure_link(prox, phone):
+        fail("Setup stopped: the encrypted link to the iPhone doesn't work yet.")
+
+    step(3, "iPhone identity key")
+    if not le_bond(helper, phone):
+        fail("Setup stopped: the iPhone didn't share its identity key. Run setup again to retry.")
+
+    step(4, "Apple Watch (optional)")
+    watch = None
+    if ask("Do you want to use an Apple Watch? Then the phone can stay on the desk, and\n"
+           "unlocking only works while the watch is unlocked on your wrist.", False):
+        watch = watch_bond(helper)
+        if not watch:
+            say("  Continuing without the watch. Run setup again later to add it.")
+
+    step(5, "Installing")
+    greeter = ask("Also allow logging in at the login screen without a password while you're near?\n"
+                  "(Experimental. A password is still needed after every reboot.)", False)
+    install(phone, watch, user, greeter)
+    say("  Installed and started.")
+
+    settings = {"near_samples": 1, "interval": 1}
+    if do_cal:
+        step(6, "Calibrating distance")
+        calibrate_and_write(prox, phone, watch, settings)
+    else:
+        write_settings(settings)
+        subprocess.run(["systemctl", "restart", "proximity-login"])
+
+    step(7, "First unlock with your password")
+    time.sleep(3)
+    if wait_for_password():
+        say("  Password unlock seen. Proximity is now active.")
+    else:
+        say("  Skipped. Proximity turns on the first time you unlock with your password.")
+
+    s = state()
+    say("\n\033[1mDone.\033[0m" + (f"  Current state: {s[0]} ({s[2]})." if len(s) >= 3 else ""))
+    say("Walk away for more than 30 seconds and come back: the screen unlocks"
+        + (" once your watch is unlocked on your wrist." if watch else " when your phone is near."))
+    say("Useful commands:\n"
+        "  proximity-login status    live readings and state\n"
+        "  proximity-login disable   turn it off instantly (enable to turn it back on)")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        say("\nSetup cancelled.")
+        sys.exit(130)

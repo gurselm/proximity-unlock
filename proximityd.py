@@ -592,6 +592,11 @@ class Daemon:
         phone has actually been seen away. After a (re)start the first "near"
         never unlocks, so restarting the daemon at the desk can't unlock a
         locked screen."""
+        if near:
+            # Coming back, the last readings are strong (near) while the slower
+            # median still holds weak ones (far). Near wins, and the away
+            # countdown resets, so it can't flip straight back to away.
+            far = False
         self.near_run = self.near_run + 1 if near else 0
         if far:
             self.far_run += 1

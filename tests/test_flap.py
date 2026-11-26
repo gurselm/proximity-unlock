@@ -76,4 +76,12 @@ sess["3"] = True; n = len(unl)
 p.kill_switch_on = lambda u: True; run_for(40, -33)
 p.kill_switch_on = lambda u: False; run_for(10, -33)
 check("kill switch off at desk -> no unlock", len(unl) == n and sess["3"])
+# coming back: last readings strong (near) while the median is still weak (far)
+d2 = p.Daemon(cfg, now=lambda: clock[0]); t = 5_000_000.0
+for i in range(20): d2.update_presence(False, True, t + 2 * i)      # away for 40 s
+d2.update_presence(True, True, t + 42)                              # back: near and "far"
+edge = d2.update_presence(True, True, t + 43)
+check("return with stale weak median -> unlock edge", edge and d2.present)
+d2.update_presence(False, True, t + 44); d2.update_presence(False, True, t + 45)
+check("...and no instant flip back to away", d2.present)
 sys.exit(0 if all(ok) else 1)
