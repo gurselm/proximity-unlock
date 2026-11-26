@@ -278,7 +278,7 @@ def calibrate(prox, phone, watch):
         ble["watch"] = prox.BleRssi(watch)
 
     def collect(seconds):
-        t0 = time.monotonic()
+        t0, since = time.monotonic(), prox.mono()  # since: the readings' clock
         link = []
         while time.monotonic() - t0 < seconds:
             if watch:
@@ -289,7 +289,7 @@ def calibrate(prox, phone, watch):
             print(f"\r  measuring... {left:2d}s ", end="", flush=True)
             time.sleep(1)
         print("\r" + " " * 30 + "\r", end="")
-        out = {k: [r for _, r in b.since(t0)] for k, b in ble.items()}
+        out = {k: [r for _, r in b.since(since)] for k, b in ble.items()}
         if watch:
             out["watch"] += link
         return out

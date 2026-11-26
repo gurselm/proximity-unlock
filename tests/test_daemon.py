@@ -6,6 +6,7 @@ atexit.register(shutil.rmtree, os.environ["PROXIMITY_RUN_DIR"], True)
 sys.path.insert(0, os.path.dirname(HERE))
 import os, sys
 import proximityd as p
+p.Daemon.background_link = False  # drive the iPhone link synchronously
 
 cfg = p.load_config(os.path.join(HERE, "conf_classic"))
 clock = [1_000_000.0]

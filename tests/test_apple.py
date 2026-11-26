@@ -22,7 +22,7 @@ check("truncated AD safe", p.apple_tlvs(bytes([9, 0xFF, 0x4C])) == [])
 class NoThread(p.BleRssi):
     def __init__(self, mac):
         self.mac, self.readings, self.keep, self.lock, self.error = mac, deque(), 60, threading.Lock(), None
-        self.started, self.apple = time.monotonic(), None
+        self.started, self.apple = p.mono(), None
 mac = "66:55:44:33:22:11"
 addr = bytes(int(x, 16) for x in reversed(mac.split(":")))
 params = addr + bytes([1]) + struct.pack("<bIH", -45, 0, len(eir)) + eir
@@ -35,7 +35,7 @@ def event(flags, rssi=-45):
     e = bytes([len(m) + 1, 0xFF]) + m
     pr = addr + bytes([1]) + struct.pack("<bIH", rssi, 0, len(e)) + e
     return struct.pack("<HHH", 0x0012, 0, len(pr)) + pr
-w = NoThread(mac); now = time.monotonic()
+w = NoThread(mac); now = p.mono()
 check("no apple data -> unknown", w.unlocked(300) == (None, None))
 w.handle(event(0x98), now); check("flags 0x98 -> unlocked", w.unlocked(300, now)[0] is True)
 w.handle(event(0x18), now); check("flags 0x18 -> locked", w.unlocked(300, now)[0] is False)

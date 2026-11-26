@@ -6,6 +6,7 @@ atexit.register(shutil.rmtree, os.environ["PROXIMITY_RUN_DIR"], True)
 sys.path.insert(0, os.path.dirname(HERE))
 import os, sys, time
 import proximityd as p
+p.Daemon.background_link = False  # drive the iPhone link synchronously
 ok = []
 def check(n, c): ok.append(c); print(("PASS " if c else "FAIL ") + n)
 vals, silent, lastv, unl_state = {}, {}, {}, {}
@@ -14,7 +15,7 @@ class FakeBle:
     def unlocked(self, max_age): return (unl_state[self.mac], 1)
     def median(self, w, m): return vals[self.mac]
     def last(self):
-        return None if lastv[self.mac] is None else (time.monotonic() - silent[self.mac], lastv[self.mac])
+        return None if lastv[self.mac] is None else (p.mono() - silent[self.mac], lastv[self.mac])
 class FakeDisc:
     def ensure(self): return True
 p.BleRssi, p.DiscoveryKeeper = FakeBle, FakeDisc
@@ -113,4 +114,42 @@ unl_state[W] = True; run_for(4, -35, -40)
 sess["3"] = True; secure[0] = False; n = len(unl)
 run_for(40, -30, -30)
 check("watch near but no iPhone secure link -> away, locked", not d.present and sess["3"] and len(unl) == n)
+# --- watch link reconnect (LE bearer only, never classic)
+class FakeDev:
+    def __init__(self): self.calls = []
+    def get_dbus_method(self, name, dbus_interface=None):
+        def m(*a, **k):
+            self.calls.append((dbus_interface, name))
+            if (dbus_interface, name) == ("org.bluez.Bearer.LE1", "Connect"): bearers["le"] = True
+            if name == "Disconnect": bearers["bredr"] = False
+        return m
+bearers = {"le": False, "bredr": False}
+dev = FakeDev()
+k = p.LinkKeeper.__new__(p.LinkKeeper)
+k.mac, k.attempts, k.successes, k.unsupported = W, 0, 0, False
+k._device = lambda: (dev, {"org.bluez.Bearer.LE1": {"Connected": bearers["le"]},
+                           "org.bluez.Bearer.BREDR1": {"Connected": bearers["bredr"]}})
+p.time.sleep, real_sleep = (lambda x: None), p.time.sleep
+k.tick()
+check("LE link down -> reconnects over the LE bearer", bearers["le"] and k.successes == 1
+      and ("org.bluez.Bearer.LE1", "Connect") in dev.calls)
+check("never uses the general (classic-preferring) Connect", ("org.bluez.Device1", "Connect") not in dev.calls)
+dev.calls.clear(); k.tick()
+check("LE link up -> nothing to do", dev.calls == [] and k.attempts == 1)
+bearers.update(le=False, bredr=True); dev.calls.clear(); k.tick()
+check("classic connection to the watch -> dropped, then LE connect",
+      dev.calls[:1] == [("org.bluez.Device1", "Disconnect")] and bearers == {"le": True, "bredr": False})
+k2 = p.LinkKeeper.__new__(p.LinkKeeper); k2.mac, k2.attempts, k2.successes, k2.unsupported = W, 0, 0, False
+k2._device = lambda: (dev, {})
+k2.tick()
+check("BlueZ without LE bearer -> gives up quietly", k2.unsupported and k2.attempts == 0)
+p.time.sleep = real_sleep
+k3 = p.LinkKeeper.__new__(p.LinkKeeper)
+k3.every, k3.fast, k3.fast_window, k3.fast_until = 15, 2, 30, 0.0
+k3.kick = p.threading.Event()
+check("normally retries every 15 s", k3.next_wait() == 15)
+k3.wake()
+check("after resume (wake) retries every 2 s", k3.next_wait() == 2 and k3.kick.is_set())
+k3.fast_until = p.mono() - 1
+check("...and back to 15 s after the window", k3.next_wait() == 15)
 sys.exit(0 if all(ok) else 1)

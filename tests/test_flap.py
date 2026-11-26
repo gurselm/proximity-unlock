@@ -6,6 +6,7 @@ atexit.register(shutil.rmtree, os.environ["PROXIMITY_RUN_DIR"], True)
 sys.path.insert(0, os.path.dirname(HERE))
 import os, sys, time
 import proximityd as p
+p.Daemon.background_link = False  # drive the iPhone link synchronously
 ok = []
 def check(n, c): ok.append(c); print(("PASS " if c else "FAIL ") + n)
 cfg = p.load_config(os.path.join(HERE, "conf_ble"))
@@ -15,7 +16,7 @@ class FakeBle:
     silent = 0  # seconds since the last reading
     def median(self, w, m): return FakeBle.val
     lastval = -40
-    def last(self): return (time.monotonic() - FakeBle.silent, FakeBle.lastval)
+    def last(self): return (p.mono() - FakeBle.silent, FakeBle.lastval)
 class FakeDisc:
     def ensure(self): return True
 p.BleRssi, p.DiscoveryKeeper = FakeBle, FakeDisc

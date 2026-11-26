@@ -51,7 +51,8 @@ unlocks.
 - **With an Apple Watch** (`watch_device`): the watch decides distance, and the iPhone
   only proves identity from anywhere in classic range (about 10 m), so the phone can
   stay on the desk. The watch's advertisements and its LE connection RSSI are both
-  used (`watch_link_rssi`).
+  used (`watch_link_rssi`). When that link drops, for example after you've been out of
+  range, the daemon reconnects it (`watch_reconnect`).
   - The watch only counts as near while it's **unlocked on your wrist**
     (`watch_require_unlocked`). Its advertisements carry an unofficial status flag
     (bit 0x80 of the flags byte in Apple's "Nearby Info" message) that clears when
@@ -73,6 +74,14 @@ unlocks.
 - **Unlock only on a return** (away → near). Locking the screen at the desk keeps it
   locked. After the daemon starts (boot, restart, reinstall) it must see you away once
   before it unlocks anything, and turning a kill switch off doesn't count as away.
+- **Sleep:** a suspend longer than `ble_away_seconds` counts as being away
+  (`sleep_counts_as_away`), since the daemon couldn't watch while asleep: close the lid,
+  go out, come back and open it, and it unlocks once you're near. On resume it restarts
+  scanning and reconnects right away. Reading ages use a clock that keeps counting
+  during sleep, so readings from before a suspend never look fresh.
+- **Connections are retried in the background** (the iPhone's secure link and the
+  watch's LE link), so a slow connect attempt while a device is out of range never
+  delays the next check.
 
 **Policy:** proximity is only allowed if you've typed your real password since boot
 and within `max_password_age_hours` (default 12). The daemon notices password logins
@@ -147,7 +156,10 @@ needs the password. Kill switches turn it off instantly.
    ```
 6. **Unlock once with your password.** Proximity stays off until you do.
 
-For faster returns, `near_samples = 1` and `interval = 1` check every second.
+For faster returns, `near_samples = 1` and `interval = 1` check every second while the
+screen is locked. While you're at the desk and unlocked it checks every `idle_interval`
+seconds (5) to save battery. Measured CPU use is about 70 ms per minute at the desk and
+250 ms per minute while locked.
 
 ## Daily use
 
@@ -180,6 +192,13 @@ password:
 - **iPhone audio:** while the link is up, the iPhone may offer the computer as an audio
   device. If it does, turn off audio for the computer in the iPhone's Bluetooth
   settings.
+- **Intel Macs with a T2 chip:** the Bluetooth driver (`hci_bcm4377`) often doesn't
+  recover from suspend. LE keeps working but classic connections time out, so the
+  iPhone's link (and with it unlocking) stops until the driver is reloaded. Install the
+  included sleep hook, which unloads the driver before suspend and reloads it after:
+  ```sh
+  sudo install -m755 contrib/t2-bluetooth-sleep /usr/lib/systemd/system-sleep/
+  ```
 - **KWallet** stays locked after a password-less greeter login.
 - **`/etc/pam.d/plasmalogin`** is a copy of the vendor file with one check added.
   Re-run `install.sh` after plasma-login-manager updates.

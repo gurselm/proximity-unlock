@@ -48,6 +48,17 @@ def log(msg):
     print(msg, flush=True)
 
 
+def mono():
+    """Seconds on a clock that keeps counting while the computer sleeps
+    (CLOCK_BOOTTIME), so readings from before a suspend age correctly."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def slept_total():
+    """Total seconds spent suspended since boot."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
 def run(cmd, timeout=10):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -76,6 +87,8 @@ def load_config(path=CONFIG_PATH):
         "ble_silent_seconds": c.getfloat("ble_silent_seconds", 120),
         "watch_device": c.get("watch_device", "").strip().upper(),
         "watch_link_rssi": c.getboolean("watch_link_rssi", True),
+        "watch_reconnect": c.getboolean("watch_reconnect", True),
+        "sleep_counts_as_away": c.getboolean("sleep_counts_as_away", True),
         "watch_require_unlocked": c.getboolean("watch_require_unlocked", True),
         "watch_flag_max_age": c.getfloat("watch_flag_max_age", 300),
         "trace": c.getboolean("trace", False),
@@ -84,6 +97,7 @@ def load_config(path=CONFIG_PATH):
         "near_samples": c.getint("near_samples", 2),
         "far_samples": c.getint("far_samples", 3),
         "interval": c.getfloat("interval", 2.0),
+        "idle_interval": c.getfloat("idle_interval", 5.0),
         "max_password_age_hours": c.getfloat("max_password_age_hours", 12),
         "unlock_session": c.getboolean("unlock_session", True),
         "notify": c.getboolean("notify", True),
@@ -147,7 +161,7 @@ class SecureLink:
         self.close()
         # Never connect to an unbonded device: a secure connect would start a
         # pairing request on the phone every cycle.
-        now = time.monotonic()
+        now = mono()
         if now - self._bond_checked > 30 or not self._bonded:
             self._bonded = is_paired(self.mac)
             self._bond_checked = now
@@ -170,6 +184,55 @@ class SecureLink:
         self.sock = s
         self.last_error = None
         return True
+
+
+class BackgroundLink:
+    """Keeps the iPhone's secure link up from a background thread. A connect
+    attempt can block for up to 8 s while the phone is out of range; done in
+    the sampling loop, that froze sampling and delayed the unlock on return.
+    ensure() now only reports the current state."""
+
+    def __init__(self, link, retry=2):
+        self.link, self.retry = link, retry
+        self.up, self.paused = False, False
+        self.kick = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def sock(self):
+        return self.link.sock
+
+    @property
+    def last_error(self):
+        return self.link.last_error
+
+    def ensure(self):
+        if self.paused:
+            self.paused = False
+            self.kick.set()
+        return self.up
+
+    def close(self):  # kill switch: drop the link and stop reconnecting
+        self.paused = True
+        self.up = False
+        self.kick.set()
+
+    def wake(self):  # e.g. after resume: try again right away
+        self.kick.set()
+
+    def _run(self):
+        while True:
+            try:
+                if self.paused:
+                    self.link.close()
+                    self.up = False
+                else:
+                    self.up = self.link.ensure()  # may block; that's fine here
+            except Exception as e:  # never die
+                self.up = False
+                log(f"secure link error: {e!r}")
+            self.kick.wait(1 if self.up else self.retry)
+            self.kick.clear()
 
 
 def read_rssi(mac, addr_type=0):
@@ -214,15 +277,19 @@ class BleRssi:
     """
 
     MGMT_EV_DEVICE_FOUND = 0x0012
+    MGMT_EV_CMD_COMPLETE = 0x0001
+    MGMT_OP_GET_CONN_INFO = 0x0031
 
     def __init__(self, mac, keep_seconds=60):
         self.mac = mac.upper()
-        self.readings = deque()  # (monotonic time, rssi)
-        self.started = time.monotonic()
+        self.readings = deque()  # (mono() time, rssi)
+        self.started = mono()
         self.apple = None  # (time, rssi, [(type, bytes)]) from the latest Apple advertisement
         self.keep = keep_seconds
         self.lock = threading.Lock()
         self.error = None
+        self.sock = None
+        self.link_last = None  # mono() time of the last link RSSI reply
         threading.Thread(target=self._run, daemon=True).start()
 
     def _open(self):
@@ -244,12 +311,27 @@ class BleRssi:
         while True:
             try:
                 s = self._open()
-                self.error = None
+                self.sock, self.error = s, None
                 while True:
-                    self.handle(s.recv(4096), time.monotonic())
+                    self.handle(s.recv(4096), mono())
             except OSError as e:
-                self.error = str(e)
+                self.sock, self.error = None, str(e)
                 time.sleep(5)
+
+    def request_conn_info(self, addr_type=1, index=0):
+        """Ask the kernel for the RSSI of our LE connection to this device
+        (mgmt Get Connection Information). The reply arrives on the same
+        socket and handle() adds it as a reading. Much cheaper than running
+        btmgmt every second. addr_type 1 = LE public, index 0 = hci0."""
+        s = self.sock
+        if not s:
+            return False
+        addr = bytes(int(x, 16) for x in reversed(self.mac.split(":")))
+        try:
+            s.send(struct.pack("<HHH", self.MGMT_OP_GET_CONN_INFO, index, 7) + addr + bytes([addr_type]))
+            return True
+        except OSError:
+            return False
 
     def add(self, rssi, now):
         with self.lock:
@@ -258,10 +340,21 @@ class BleRssi:
                 self.readings.popleft()
 
     def handle(self, pkt, now):
-        if len(pkt) < 6 + 14:
+        if len(pkt) < 6:
             return
         opcode, _index, _plen = struct.unpack_from("<HHH", pkt, 0)
-        if opcode != self.MGMT_EV_DEVICE_FOUND:
+        if opcode == self.MGMT_EV_CMD_COMPLETE:
+            # reply to request_conn_info: cmd opcode, status, addr, type, rssi, ...
+            if len(pkt) >= 6 + 3 + 10:
+                cmd, status = struct.unpack_from("<HB", pkt, 6)
+                mac = ":".join(f"{b:02X}" for b in reversed(pkt[9:15]))
+                rssi = struct.unpack_from("<b", pkt, 16)[0]
+                if (cmd == self.MGMT_OP_GET_CONN_INFO and status == 0 and mac == self.mac
+                        and rssi not in (127, -127)):
+                    self.add(rssi, now)
+                    self.link_last = now
+            return
+        if opcode != self.MGMT_EV_DEVICE_FOUND or len(pkt) < 6 + 14:
             return
         mac = ":".join(f"{b:02X}" for b in reversed(pkt[6:12]))
         addr_type, rssi = pkt[12], struct.unpack_from("<b", pkt, 13)[0]
@@ -276,7 +369,7 @@ class BleRssi:
                     self.apple = (now, rssi, tlvs)
 
     def median(self, window_seconds, min_readings, now=None):
-        now = time.monotonic() if now is None else now
+        now = mono() if now is None else now
         with self.lock:
             vals = [r for t, r in self.readings if now - t <= window_seconds]
         if len(vals) < min_readings:
@@ -292,7 +385,7 @@ class BleRssi:
         bit 0x80 is set while the watch is on the wrist and unlocked (seen on
         this watch and reported by others; unofficial). Returns (True/False/None
         for unknown, age in seconds)."""
-        now = time.monotonic() if now is None else now
+        now = mono() if now is None else now
         with self.lock:
             a = self.apple
         if not a:
@@ -305,20 +398,103 @@ class BleRssi:
 
     def recent(self, n, window_seconds, now=None):
         """The last n readings, if all of them are from the last window_seconds."""
-        now = time.monotonic() if now is None else now
+        now = mono() if now is None else now
         with self.lock:
             vals = [r for t, r in list(self.readings)[-n:] if now - t <= window_seconds]
         return vals if len(vals) == n else None
 
     def since(self, t):
-        """Readings newer than monotonic time t."""
+        """Readings newer than mono() time t."""
         with self.lock:
             return [(ts, r) for ts, r in self.readings if ts > t]
 
     def count(self, window_seconds, now=None):
-        now = time.monotonic() if now is None else now
+        now = mono() if now is None else now
         with self.lock:
             return sum(1 for t, _ in self.readings if now - t <= window_seconds)
+
+
+class LinkKeeper:
+    """Reconnects the watch's LE link when it drops (e.g. after you were out of
+    range). The link gives an RSSI reading every sample instead of an
+    advertisement every ~6 s. Runs in its own thread so a slow connect never
+    delays sampling.
+
+    Uses BlueZ's LE-only bearer (org.bluez.Bearer.LE1). The general Connect
+    (`bluetoothctl connect`) prefers classic Bluetooth for the watch, then
+    tries audio profiles and makes the desktop ask to pair with a PIN."""
+
+    BLUEZ = "org.bluez"
+
+    def __init__(self, mac, every=15, fast=2, fast_window=30):
+        self.mac, self.every, self.fast, self.fast_window = mac, every, fast, fast_window
+        self.fast_until = 0.0
+        self.attempts = self.successes = 0
+        self.unsupported = False
+        self._bus = None
+        self.kick = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def wake(self):
+        """Try now, then every `fast` seconds for `fast_window` seconds: right
+        after a resume the adapter may still be coming back."""
+        self.fast_until = mono() + self.fast_window
+        self.kick.set()
+
+    def next_wait(self):
+        return self.fast if mono() < self.fast_until else self.every
+
+    def _device(self):
+        """The watch's BlueZ object. Its path is named after the address it
+        first paired from, not its identity address, so look it up."""
+        import dbus
+        if self._bus is None:
+            self._bus = dbus.SystemBus(private=True)  # this thread's own connection
+        om = dbus.Interface(self._bus.get_object(self.BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
+        for path, ifaces in om.GetManagedObjects().items():
+            d = ifaces.get("org.bluez.Device1")
+            if d and str(d.get("Address", "")).upper() == self.mac:
+                return self._bus.get_object(self.BLUEZ, path), ifaces
+        return None, {}
+
+    def tick(self):
+        import dbus
+        dev, ifaces = self._device()
+        if dev is None:
+            return
+        le, bredr = ifaces.get("org.bluez.Bearer.LE1"), ifaces.get("org.bluez.Bearer.BREDR1")
+        if le is None:
+            if not self.unsupported:
+                log("watch reconnect: this BlueZ has no LE bearer interface; not reconnecting")
+            self.unsupported = True
+            return
+        if bredr and bredr.get("Connected") and not le.get("Connected"):
+            # A classic connection to the watch is never wanted (no bond, PIN prompts).
+            log("dropping classic Bluetooth connection to the watch")
+            try:
+                dbus.Interface(dev, "org.bluez.Device1").Disconnect()
+            except dbus.exceptions.DBusException:
+                pass
+            time.sleep(2)
+        if le.get("Connected"):
+            return
+        self.attempts += 1
+        try:
+            dbus.Interface(dev, "org.bluez.Bearer.LE1").Connect(timeout=20)
+            self.successes += 1
+            log("watch link reconnected")
+        except dbus.exceptions.DBusException:
+            pass  # out of range, or a connect already in progress
+
+    def _run(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as e:  # never die
+                log(f"watch reconnect error: {e!r}")
+                self._bus = None
+            self.kick.wait(self.next_wait())
+            self.kick.clear()
 
 
 class DiscoveryKeeper:
@@ -402,7 +578,32 @@ def password_policy(cfg, now):
 
 
 def graphical_sessions(user):
-    """{session_id: locked_bool} for the user's local graphical sessions."""
+    """{session_id: locked_bool} for the user's local graphical sessions.
+    Asks logind over D-Bus (no process per check); loginctl as a fallback."""
+    try:
+        return sessions_dbus(user)
+    except Exception:
+        return sessions_loginctl(user)
+
+
+def sessions_dbus(user):
+    import dbus
+    bus = dbus.SystemBus()  # dbus-python reuses one shared connection
+    login1 = "org.freedesktop.login1"
+    mgr = dbus.Interface(bus.get_object(login1, "/org/freedesktop/login1"), login1 + ".Manager")
+    out = {}
+    for sid, _uid, name, _seat, path in mgr.ListSessions():
+        if str(name) != user:
+            continue
+        props = dbus.Interface(bus.get_object(login1, path),
+                               "org.freedesktop.DBus.Properties").GetAll(login1 + ".Session")
+        if str(props["Type"]) in ("wayland", "x11") and not props["Remote"] \
+                and str(props["State"]) != "closing":
+            out[str(sid)] = bool(props["LockedHint"])
+    return out
+
+
+def sessions_loginctl(user):
     r = run(["loginctl", "list-sessions", "--no-legend"])
     out = {}
     if not r or r.returncode != 0:
@@ -441,10 +642,16 @@ def notify(cfg, title, body):
 
 
 class Daemon:
+    background_link = True  # tests turn this off to drive the link synchronously
+
     def __init__(self, cfg, now=time.time):
         self.cfg = cfg
         self.now = now
-        self.link = SecureLink(cfg["device"], cfg["psm"], SEC_LEVELS[cfg["security"]])
+        link = SecureLink(cfg["device"], cfg["psm"], SEC_LEVELS[cfg["security"]])
+        self.link = BackgroundLink(link) if self.background_link else link
+        self.link_keeper = None
+        self.slept_ref = None  # slept_total() at the previous step
+        self.disc_ok = True
         self.rssi = deque(maxlen=cfg["window"])
         self.near_run = 0
         self.far_run = cfg["far_samples"]
@@ -459,13 +666,15 @@ class Daemon:
         self.pending_notes = []  # (due_time, deadline, title, body)
         self.ble = self.disc = self.watch = None
         self.dist_src = None  # "watch" or "iPhone" when a watch is configured
-        self.trace_t = time.monotonic()  # advertisements already traced
+        self.trace_t = mono()  # advertisements already traced
         self.steps = 0
         if cfg["distance"] == "ble":
             self.ble = BleRssi(cfg["device"])
             self.disc = DiscoveryKeeper()
             if cfg["watch_device"]:
                 self.watch = BleRssi(cfg["watch_device"])
+                if cfg["watch_link_rssi"] and cfg["watch_reconnect"]:
+                    self.link_keeper = LinkKeeper(cfg["watch_device"])
 
     # --- presence
     def sample(self):
@@ -494,9 +703,13 @@ class Daemon:
                     # The watch keeps an LE connection to the laptop (it bonded
                     # as a heart-rate strap). Its link RSSI is in dBm like the
                     # advertisements but available every sample, not every ~6 s.
-                    conn, _ = read_rssi(self.cfg["watch_device"], 1)
-                    if conn is not None and conn not in (127, -127):
-                        self.watch.add(conn, time.monotonic())
+                    if hasattr(self.watch, "request_conn_info"):
+                        # reply is added by the reader thread, used from the next sample
+                        self.watch.request_conn_info()
+                    else:
+                        conn, _ = read_rssi(self.cfg["watch_device"], 1)
+                        if conn is not None and conn not in (127, -127):
+                            self.watch.add(conn, mono())
                 watch = self.ble_eval(self.watch, "watch", self.cfg["watch_rssi_threshold"],
                                       self.cfg["watch_away_threshold"])
                 wsilent = watch[3]
@@ -507,6 +720,10 @@ class Daemon:
                 # A locked (or unknown) watch can't vouch for you: it may be off
                 # someone's wrist. It still measures distance (so walking off
                 # with it counts as away), but it never counts as near.
+                ll = getattr(self.watch, "link_last", None)
+                if self.cfg["watch_link_rssi"] and hasattr(self.watch, "link_last"):
+                    self.readings_note.append(
+                        "watch link: " + (f"last reading {mono() - ll:.0f}s ago" if ll else "no readings yet"))
                 usable = not self.cfg["watch_require_unlocked"] or unlocked is True
                 if self.watch.last() is not None and not wsilent:
                     src = "watch"
@@ -557,15 +774,15 @@ class Daemon:
         self.readings_note.append(
             f"{label}: median {rssi if rssi is not None else '-'} dBm (need >= {near_thr}, away < {away_thr}), "
             f"{n} readings in {self.cfg['ble_window_seconds']:.0f}s, last "
-            + (f"{last[1]} dBm {time.monotonic() - last[0]:.0f}s ago" if last else "never"))
+            + (f"{last[1]} dBm {mono() - last[0]:.0f}s ago" if last else "never"))
         if rssi is None:
             # Too few readings for a median (devices advertise every few seconds).
             # Near still needs a median, but judge "far" by the last reading, so a
             # short gap doesn't reset the away countdown while walking off.
             # Silence counts from the last reading, or from startup if none yet,
             # so a fresh start doesn't look like "away" (which would arm an unlock).
-            since = last[0] if last else getattr(ble, "started", time.monotonic())
-            gap = time.monotonic() - since
+            since = last[0] if last else getattr(ble, "started", mono())
+            gap = mono() - since
             if gap >= self.cfg["ble_silent_seconds"]:
                 why = f"{label}: no BLE readings for {gap:.0f}s"
                 return False, None, True, True, why
@@ -676,10 +893,38 @@ class Daemon:
         self.pending_notes = keep
 
     # --- main step
+    def check_resume(self):
+        """Notice a suspend/resume between two steps. Bluetooth scanning and
+        links don't survive a suspend, so restart them right away. A long sleep
+        counts as being away: you likely left, and the daemon couldn't watch."""
+        slept = slept_total()
+        gap = 0 if self.slept_ref is None else slept - self.slept_ref
+        self.slept_ref = slept
+        if gap < 5:
+            return
+        log(f"resumed after {gap:.0f}s asleep")
+        self.steps = 0  # re-check LE discovery in this step
+        for keeper in (self.link, self.link_keeper):
+            if hasattr(keeper, "wake"):
+                keeper.wake()
+        if self.cfg["sleep_counts_as_away"] and gap >= self.cfg["ble_away_seconds"]:
+            if self.present or not self.seen_away:
+                log("long sleep: counting as away")
+            self.present, self.seen_away = False, True
+            self.near_run, self.far_since = 0, None
+
     def step(self):
         now = self.now()
-        if self.disc and self.steps % 10 == 0 and not self.disc.ensure():
-            log(f"cannot start LE discovery: {self.disc.error}")
+        self.check_resume()
+        # Re-check LE discovery every 10 steps, and every step while it's failing
+        # (e.g. the adapter is still coming back after a resume or driver reload).
+        if self.disc and (self.steps % 10 == 0 or not self.disc_ok):
+            ok = self.disc.ensure()
+            if not ok and self.disc_ok:
+                log(f"cannot start LE discovery: {self.disc.error}")
+            elif ok and not self.disc_ok:
+                log("LE discovery running again")
+            self.disc_ok = ok
         self.steps += 1
         self.track_sessions(now)
         if kill_switch_on(self.cfg["user"]):
@@ -708,6 +953,16 @@ class Daemon:
             log(f"near but not unlocking: {reason}")
         self.flush_notes(now)
 
+    def next_interval(self):
+        """Check every `interval` seconds while a session is locked (to unlock
+        quickly when you return), but only every `idle_interval` while you're
+        here and unlocked: noticing that you left takes ble_away_seconds anyway.
+        Saves CPU wake-ups and battery most of the day."""
+        locked = any((self.sessions or {}).values())
+        if locked or not self.present:
+            return self.cfg["interval"]
+        return max(self.cfg["interval"], self.cfg["idle_interval"])
+
     def loop(self):
         write_atomic(STATE_FILE, f"denied {int(self.now())} starting\n")
         while True:
@@ -715,7 +970,7 @@ class Daemon:
                 self.step()
             except Exception as e:  # never die; a stale state file means "denied"
                 log(f"error: {e!r}")
-            time.sleep(self.cfg["interval"])
+            time.sleep(self.next_interval())
 
 
 # ---------------------------------------------------------------- entry points
@@ -735,7 +990,7 @@ def calibrate(cfg):
             n += 1
             secure = link.ensure()
             last = ble.last()
-            age = f"{time.monotonic() - last[0]:4.0f}s ago" if last else "never"
+            age = f"{mono() - last[0]:4.0f}s ago" if last else "never"
             med = ble.median(cfg["ble_window_seconds"], cfg["ble_min_readings"])
             near = secure and med is not None and med >= cfg["ble_rssi_threshold"]
             print(f"secure link {'ok ' if secure else 'NO '} last ble rssi "
@@ -744,7 +999,7 @@ def calibrate(cfg):
                   + (f"  [{ble.error}]" if ble.error else ""))
             if watch:
                 last = watch.last()
-                age = f"{time.monotonic() - last[0]:4.0f}s ago" if last else "never"
+                age = f"{mono() - last[0]:4.0f}s ago" if last else "never"
                 med = watch.median(cfg["ble_window_seconds"], cfg["ble_min_readings"])
                 wnear = med is not None and med >= cfg["watch_rssi_threshold"]
                 print(f"     watch            last ble rssi {last[1] if last else '-':>4} ({age})  "

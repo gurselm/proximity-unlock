@@ -1,0 +1,29 @@
+#!/bin/sh
+# Optional systemd sleep hook for Intel Macs with a T2 chip (Bluetooth driver
+# hci_bcm4377). After a suspend the chip often keeps doing Bluetooth LE but
+# classic connections time out ("hci0: command ... tx timeout") until the
+# driver is reloaded. proximity-unlock needs classic Bluetooth for the
+# iPhone's encrypted link, so unlocking stops working after the first sleep.
+#
+# Install:  sudo install -m755 contrib/t2-bluetooth-sleep /usr/lib/systemd/system-sleep/
+# Remove:   sudo rm /usr/lib/systemd/system-sleep/t2-bluetooth-sleep
+#
+# Both steps are idempotent: unload only if loaded, load only if not loaded.
+
+LOG=/var/log/t2-resume.log
+
+case "$1" in
+    pre)
+        if [ -d /sys/module/hci_bcm4377 ]; then
+            /usr/bin/modprobe -r hci_bcm4377 2>/dev/null
+            echo "$(date): bluetooth (hci_bcm4377) unloaded for suspend" >> "$LOG"
+        fi
+        ;;
+    post)
+        if [ ! -d /sys/module/hci_bcm4377 ]; then
+            /usr/bin/modprobe hci_bcm4377
+            echo "$(date): bluetooth (hci_bcm4377) reloaded after resume" >> "$LOG"
+        fi
+        ;;
+esac
+exit 0
