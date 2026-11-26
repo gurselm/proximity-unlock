@@ -23,50 +23,76 @@ fi
 id "$USER_NAME" >/dev/null 2>&1 || { echo "no such user: $USER_NAME"; exit 1; }
 cd "$(dirname "$0")"
 
+# Migrate an install made under the project's old name (proximity-login).
+OLD=proximity-login
+if [ -e /etc/systemd/system/$OLD.service ]; then
+    echo "Migrating from the old name ($OLD)..."
+    systemctl disable --now $OLD.service 2>/dev/null || true
+    rm -f /etc/systemd/system/$OLD.service
+    systemctl daemon-reload
+fi
+if [ -f /etc/$OLD.conf ] && [ ! -f /etc/proximity-unlock.conf ]; then
+    mv /etc/$OLD.conf /etc/proximity-unlock.conf
+fi
+if [ -e /etc/$OLD.disabled ]; then
+    mv /etc/$OLD.disabled /etc/proximity-unlock.disabled
+fi
+if [ -f /run/$OLD/last-password ] && [ ! -f /run/proximity-unlock/last-password ]; then
+    install -d -m 755 /run/proximity-unlock   # keep "password used since boot"
+    cp -p /run/$OLD/last-password /run/proximity-unlock/last-password
+fi
+HOME_DIR=$(getent passwd "$USER_NAME" | cut -d: -f6)
+if [ -n "$HOME_DIR" ] && [ -e "$HOME_DIR/.config/$OLD/disabled" ]; then
+    runuser -u "$USER_NAME" -- mkdir -p "$HOME_DIR/.config/proximity-unlock"
+    runuser -u "$USER_NAME" -- mv "$HOME_DIR/.config/$OLD/disabled" "$HOME_DIR/.config/proximity-unlock/disabled"
+    rmdir "$HOME_DIR/.config/$OLD" 2>/dev/null || true
+fi
+rm -rf /usr/local/lib/$OLD /usr/local/bin/$OLD /run/$OLD
+
 bluetoothctl info "$MAC" | grep -q 'Paired: yes' || echo "WARNING: $MAC is not paired yet (bluetoothctl pair $MAC)"
 
-install -Dm755 proximityd.py /usr/local/lib/proximity-login/proximityd.py
-install -Dm755 pam-check.sh  /usr/local/lib/proximity-login/pam-check.sh
-install -Dm755 proximity-login /usr/local/bin/proximity-login
-install -Dm755 le-pair-helper.py /usr/local/lib/proximity-login/le-pair-helper.py
-if [ -f /etc/proximity-login.conf ] && ! grep -q '^distance' /etc/proximity-login.conf; then
-    mv /etc/proximity-login.conf /etc/proximity-login.conf.old   # older config format
-    echo "Old config moved to /etc/proximity-login.conf.old"
+install -Dm755 proximityd.py /usr/local/lib/proximity-unlock/proximityd.py
+install -Dm755 pam-check.sh  /usr/local/lib/proximity-unlock/pam-check.sh
+install -Dm755 proximity-unlock /usr/local/bin/proximity-unlock
+install -Dm755 le-pair-helper.py /usr/local/lib/proximity-unlock/le-pair-helper.py
+if [ -f /etc/proximity-unlock.conf ] && ! grep -q '^distance' /etc/proximity-unlock.conf; then
+    mv /etc/proximity-unlock.conf /etc/proximity-unlock.conf.old   # older config format
+    echo "Old config moved to /etc/proximity-unlock.conf.old"
 fi
-if [ ! -f /etc/proximity-login.conf ]; then
+if [ ! -f /etc/proximity-unlock.conf ]; then
     sed -e "s/^device = .*/device = $MAC/" -e "s/^user *=.*/user = $USER_NAME/" \
-        proximity-login.conf > /etc/proximity-login.conf
-    chmod 644 /etc/proximity-login.conf
+        proximity-unlock.conf > /etc/proximity-unlock.conf
+    chmod 644 /etc/proximity-unlock.conf
 else
-    sed -i -e "s/^device = .*/device = $MAC/" -e "s/^psm = 3$/psm = 1/" /etc/proximity-login.conf
+    sed -i -e "s/^device = .*/device = $MAC/" -e "s/^psm = 3$/psm = 1/" /etc/proximity-unlock.conf
     if [ "$USER_SET" = yes ]; then
-        sed -i "s/^user *=.*/user = $USER_NAME/" /etc/proximity-login.conf
+        sed -i "s/^user *=.*/user = $USER_NAME/" /etc/proximity-unlock.conf
     fi
 fi
 if [ -n "$WATCH" ]; then
-    if grep -q '^watch_device' /etc/proximity-login.conf; then
-        sed -i "s/^watch_device.*/watch_device = $WATCH/" /etc/proximity-login.conf
+    if grep -q '^watch_device' /etc/proximity-unlock.conf; then
+        sed -i "s/^watch_device.*/watch_device = $WATCH/" /etc/proximity-unlock.conf
     else
-        printf '\n# Apple Watch as a second distance source (identity still from the iPhone)\nwatch_device = %s\n' "$WATCH" >> /etc/proximity-login.conf
+        printf '\n# Apple Watch as a second distance source (identity still from the iPhone)\nwatch_device = %s\n' "$WATCH" >> /etc/proximity-unlock.conf
     fi
     bluetoothctl info "$WATCH" | grep -q 'Bonded: yes' || echo "WARNING: watch $WATCH has no bond yet (python3 le-pair-helper.py --watch)"
 fi
-install -Dm644 proximity-login.service /etc/systemd/system/proximity-login.service
+install -Dm644 proximity-unlock.service /etc/systemd/system/proximity-unlock.service
 systemctl daemon-reload
-systemctl enable proximity-login.service
-systemctl restart proximity-login.service
+systemctl enable proximity-unlock.service
+systemctl restart proximity-unlock.service
 
 if [ "$GREETER" = yes ]; then
     # /etc/pam.d/X overrides /usr/lib/pam.d/X. Copy the vendor file and add our
     # check before the password stack. On failure it falls through to password.
-    if [ -f /etc/pam.d/plasmalogin ] && ! grep -q proximity-login /etc/pam.d/plasmalogin; then
+    if [ -f /etc/pam.d/plasmalogin ] && ! grep -qE 'proximity-(unlock|login)' /etc/pam.d/plasmalogin; then
         cp /etc/pam.d/plasmalogin /etc/pam.d/plasmalogin.pre-proximity
     fi
     awk '
         !done && /^auth[ \t]+include[ \t]+system-login/ {
-            print "# proximity-login: password-less login while the paired Bluetooth device is near"
+            print "# proximity-unlock: password-less login while the paired Bluetooth device is near"
             print "auth        requisite   pam_nologin.so"
-            print "auth        [success=done default=ignore]  pam_exec.so quiet /usr/local/lib/proximity-login/pam-check.sh"
+            print "auth        [success=done default=ignore]  pam_exec.so quiet /usr/local/lib/proximity-unlock/pam-check.sh"
             done=1
         }
         { print }
@@ -74,12 +100,20 @@ if [ "$GREETER" = yes ]; then
     grep -q pam-check.sh /etc/pam.d/plasmalogin.new || { echo "could not patch PAM file"; rm /etc/pam.d/plasmalogin.new; exit 1; }
     mv /etc/pam.d/plasmalogin.new /etc/pam.d/plasmalogin
     echo "Greeter PAM override written to /etc/pam.d/plasmalogin"
+elif grep -qE 'proximity-(unlock|login)' /etc/pam.d/plasmalogin 2>/dev/null; then
+    # Greeter part not wanted (any more): put the original back.
+    if [ -f /etc/pam.d/plasmalogin.pre-proximity ]; then
+        mv /etc/pam.d/plasmalogin.pre-proximity /etc/pam.d/plasmalogin
+    else
+        rm /etc/pam.d/plasmalogin   # vendor /usr/lib/pam.d/plasmalogin applies again
+    fi
+    echo "Greeter PAM override removed"
 fi
 
 cat <<EOF
 Installed.
-  1. proximity-login calibrate     # pick rssi_threshold, edit /etc/proximity-login.conf
-  2. sudo systemctl restart proximity-login
+  1. proximity-unlock calibrate     # pick rssi_threshold, edit /etc/proximity-unlock.conf
+  2. sudo systemctl restart proximity-unlock
   3. Lock and unlock once with your password (proximity stays off until you do)
-  proximity-login status | disable | enable | logs
+  proximity-unlock status | disable | enable | logs
 EOF

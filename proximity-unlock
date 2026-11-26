@@ -1,0 +1,43 @@
+#!/bin/sh
+# proximity-unlock status|disable|enable|calibrate|watch-flags|logs
+RUN=/run/proximity-unlock
+USER_KILL="$HOME/.config/proximity-unlock/disabled"
+case "${1:-status}" in
+  status)
+    if [ -r "$RUN/state" ]; then
+        read -r status ts reason < "$RUN/state"
+        echo "state: $status ($reason), updated $(( $(date +%s) - ts ))s ago"
+    else
+        echo "state: daemon not running"
+    fi
+    [ -r "$RUN/readings" ] && sed 's/^/  /' "$RUN/readings"
+    if [ -r "$RUN/last-password" ]; then
+        echo "last password auth: $(date -d @"$(cat "$RUN/last-password")")"
+    else
+        echo "last password auth: none since boot (proximity inactive until you use your password)"
+    fi
+    [ -e /etc/proximity-unlock.disabled ] && echo "DISABLED system-wide (/etc/proximity-unlock.disabled)"
+    [ -e "$USER_KILL" ] && echo "DISABLED by you ($USER_KILL)"
+    systemctl is-active --quiet proximity-unlock && echo "service: running" || echo "service: NOT running"
+    ;;
+  disable)
+    mkdir -p "$(dirname "$USER_KILL")" && touch "$USER_KILL" && echo "Proximity unlock disabled. Re-enable: proximity-unlock enable"
+    ;;
+  enable)
+    rm -f "$USER_KILL"
+    [ -e /etc/proximity-unlock.disabled ] && echo "Still disabled system-wide: sudo rm /etc/proximity-unlock.disabled"
+    echo "Proximity unlock enabled for $(id -un)."
+    ;;
+  calibrate)
+    exec sudo /usr/bin/python3 /usr/local/lib/proximity-unlock/proximityd.py calibrate
+    ;;
+  watch-flags)
+    exec sudo /usr/bin/python3 /usr/local/lib/proximity-unlock/proximityd.py watch-flags
+    ;;
+  logs)
+    exec journalctl -u proximity-unlock -t proximity-unlock -f
+    ;;
+  *)
+    echo "usage: proximity-unlock status|disable|enable|calibrate|watch-flags|logs"; exit 2
+    ;;
+esac

@@ -5,13 +5,13 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/proximity-pam-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/run" "$T/home/.config/proximity-login"
+mkdir -p "$T/run" "$T/home/.config/proximity-unlock"
 printf '[proximity]\nuser = tester\n' > "$T/conf"
 
 # Same script, but: temp paths, state owned by us instead of root, no syslog.
 sed -e "s|^CONF=.*|CONF=$T/conf|" \
     -e "s|^RUN=.*|RUN=$T/run|" \
-    -e "s|/etc/proximity-login.disabled|$T/kill|" \
+    -e "s|/etc/proximity-unlock.disabled|$T/kill|" \
     -e "s|^home=.*|home=$T/home|" \
     -e "s|= 0 \] \|\| exit 1|= $(id -u) ] \|\| exit 1|" \
     -e "s|^logger .*|true|" \
@@ -40,9 +40,9 @@ state denied "$now" away;        expect 1 "denied -> password"
 state allowed "$now";            expect 1 "other user -> password" PAM_USER=someone
 state allowed "$now";            expect 1 "remote login -> password" PAM_RHOST=10.0.0.5
 touch "$T/kill";                 expect 1 "system kill switch -> password"; rm "$T/kill"
-touch "$T/home/.config/proximity-login/disabled"
+touch "$T/home/.config/proximity-unlock/disabled"
                                  expect 1 "user kill switch -> password"
-rm "$T/home/.config/proximity-login/disabled"
+rm "$T/home/.config/proximity-unlock/disabled"
                                  expect 0 "kill switch removed -> login"
 
 echo "pam: $passes passed, $fails failed"

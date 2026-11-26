@@ -27,8 +27,8 @@ from gi.repository import GLib
 
 BLUEZ = "org.bluez"
 ADAPTER = "/org/bluez/hci0"
-APP = "/org/proximitylogin/app"
-ADV = "/org/proximitylogin/adv"
+APP = "/org/proximityunlock/app"
+ADV = "/org/proximityunlock/adv"
 GATT_SERVICE = "org.bluez.GattService1"
 GATT_CHRC = "org.bluez.GattCharacteristic1"
 DBUS_OM = "org.freedesktop.DBus.ObjectManager"
@@ -58,7 +58,7 @@ class Advertisement(dbus.service.Object):
             "Type": "peripheral",
             "ServiceUUIDs": dbus.Array(["180D" if self.watch else "1812"], signature="s"),
             "Appearance": dbus.UInt16(0x0341 if self.watch else 0x03C1),  # HR belt / keyboard
-            "LocalName": "ProximityLogin",
+            "LocalName": "proximity-unlock",
             "Discoverable": dbus.Boolean(True),
         }
 
@@ -131,7 +131,7 @@ class _Service(dbus.service.Object):
     pass
 
 
-AGENT = "/org/proximitylogin/agent"
+AGENT = "/org/proximityunlock/agent"
 
 
 class JustWorksAgent(dbus.service.Object):
@@ -321,14 +321,14 @@ def main():
     timeout = int(args[0]) if args else 180
     mac = None
     try:
-        for line in open("/etc/proximity-login.conf"):
+        for line in open("/etc/proximity-unlock.conf"):
             if line.strip().startswith("device"):
                 mac = line.split("=", 1)[1].strip().upper()
     except OSError:
         pass
     result = pair(mac, watch, timeout)
     if result and watch:
-        print(f"Use {result} as watch_device in /etc/proximity-login.conf.")
+        print(f"Use {result} as watch_device in /etc/proximity-unlock.conf.")
     sys.exit(0 if result else 1)
 
 

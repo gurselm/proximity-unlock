@@ -4,7 +4,7 @@ After=bluetooth.service systemd-logind.service
 Wants=bluetooth.service
 
 [Service]
-ExecStart=/usr/bin/python3 /usr/local/lib/proximity-login/proximityd.py
+ExecStart=/usr/bin/python3 /usr/local/lib/proximity-unlock/proximityd.py
 Restart=always
 RestartSec=5
 

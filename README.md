@@ -1,4 +1,4 @@
-# ProximityLogin
+# proximity-unlock
 
 Bluetooth proximity unlock for Linux (KDE Plasma 6), keyed to a paired **iPhone**,
 with an optional **Apple Watch** for fast, wrist-based distance. Walk away and come
@@ -92,8 +92,10 @@ needs the password. Kill switches turn it off instantly.
 
 1. Pair your iPhone with the computer in the system Bluetooth settings (accept the
    prompts on both sides).
-2. From the project folder, run the guided setup:
+2. Download it and run the guided setup:
    ```sh
+   git clone https://github.com/gurselm/proximity-unlock
+   cd proximity-unlock
    ./proximity-setup
    ```
    It asks for your password (sudo), then walks you through everything:
@@ -136,12 +138,12 @@ needs the password. Kill switches turn it off instantly.
 5. **Calibrate.** Hold the phone (or wear the watch) where unlocking should start,
    note the median, then step back about 2 m and note it again:
    ```sh
-   proximity-login calibrate
+   proximity-unlock calibrate
    ```
    Set `ble_rssi_threshold` (and `watch_rssi_threshold`, `watch_away_threshold`) in
-   `/etc/proximity-login.conf` between the two, then restart:
+   `/etc/proximity-unlock.conf` between the two, then restart:
    ```sh
-   sudo systemctl restart proximity-login
+   sudo systemctl restart proximity-unlock
    ```
 6. **Unlock once with your password.** Proximity stays off until you do.
 
@@ -150,14 +152,14 @@ For faster returns, `near_samples = 1` and `interval = 1` check every second.
 ## Daily use
 
 ```sh
-proximity-login status        # state, live readings, watch lock, last password time
-proximity-login disable       # kill switch for your user (instant)
-proximity-login enable
-proximity-login logs
-proximity-login watch-flags   # raw Apple Nearby Info bytes from the watch
+proximity-unlock status        # state, live readings, watch lock, last password time
+proximity-unlock disable       # kill switch for your user (instant)
+proximity-unlock enable
+proximity-unlock logs
+proximity-unlock watch-flags   # raw Apple Nearby Info bytes from the watch
 ```
 
-To disable it system-wide: `sudo touch /etc/proximity-login.disabled`.
+To disable it system-wide: `sudo touch /etc/proximity-unlock.disabled`.
 To troubleshoot slow unlocks, set `trace = yes` to log every watch reading while away.
 `sudo ./uninstall.sh` removes everything except the config.
 
@@ -174,7 +176,7 @@ password:
   aren't prevented. Notifications and the password-age limit reduce the risk.
 - **The watch lock flag is unprotected** and reverse-engineered. It's an extra check,
   not identity. If a watchOS update breaks it, set `watch_require_unlocked = no` and
-  look at `proximity-login watch-flags`.
+  look at `proximity-unlock watch-flags`.
 - **iPhone audio:** while the link is up, the iPhone may offer the computer as an audio
   device. If it does, turn off audio for the computer in the iPhone's Bluetooth
   settings.

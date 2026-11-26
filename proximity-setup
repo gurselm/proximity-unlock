@@ -18,9 +18,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONF = "/etc/proximity-login.conf"
-LAST_PASSWORD_FILE = "/run/proximity-login/last-password"
-STATE_FILE = "/run/proximity-login/state"
+CONF = "/etc/proximity-unlock.conf"
+LAST_PASSWORD_FILE = "/run/proximity-unlock/last-password"
+STATE_FILE = "/run/proximity-unlock/state"
 
 
 # ---------------------------------------------------------------- output
@@ -390,7 +390,7 @@ def calibrate_and_write(prox, phone, watch, settings):
         settings[f"{prefix}_rssi_threshold"] = near
         settings[f"{prefix}_away_threshold"] = away
     write_settings(settings)
-    subprocess.run(["systemctl", "restart", "proximity-login"])
+    subprocess.run(["systemctl", "restart", "proximity-unlock"])
 
 
 def recalibrate():
@@ -457,7 +457,7 @@ def main():
         calibrate_and_write(prox, phone, watch, settings)
     else:
         write_settings(settings)
-        subprocess.run(["systemctl", "restart", "proximity-login"])
+        subprocess.run(["systemctl", "restart", "proximity-unlock"])
 
     step(7, "First unlock with your password")
     time.sleep(3)
@@ -471,8 +471,8 @@ def main():
     say("Walk away for more than 30 seconds and come back: the screen unlocks"
         + (" once your watch is unlocked on your wrist." if watch else " when your phone is near."))
     say("Useful commands:\n"
-        "  proximity-login status    live readings and state\n"
-        "  proximity-login disable   turn it off instantly (enable to turn it back on)")
+        "  proximity-unlock status    live readings and state\n"
+        "  proximity-unlock disable   turn it off instantly (enable to turn it back on)")
 
 
 if __name__ == "__main__":

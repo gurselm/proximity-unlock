@@ -2,8 +2,8 @@
 # Called by pam_exec (as root) from the plasmalogin greeter's auth stack.
 # Exit 0 = allow login without a password. Anything else falls through to the
 # normal password prompt.
-CONF=/etc/proximity-login.conf
-RUN=/run/proximity-login
+CONF=/etc/proximity-unlock.conf
+RUN=/run/proximity-unlock
 STATE=$RUN/state
 MAX_AGE=10
 
@@ -13,9 +13,9 @@ allowed_user=$(sed -n 's/^[[:space:]]*user[[:space:]]*=[[:space:]]*//p' "$CONF" 
 [ -z "$PAM_RHOST" ] || exit 1
 
 # Kill switches (checked here too, so they act instantly).
-[ -e /etc/proximity-login.disabled ] && exit 1
+[ -e /etc/proximity-unlock.disabled ] && exit 1
 home=$(getent passwd "$PAM_USER" | cut -d: -f6)
-[ -n "$home" ] && [ -e "$home/.config/proximity-login/disabled" ] && exit 1
+[ -n "$home" ] && [ -e "$home/.config/proximity-unlock/disabled" ] && exit 1
 
 # The daemon decides (secure link + RSSI + password policy); state must be
 # root-owned and fresh, otherwise the daemon isn't running -> deny.
@@ -25,5 +25,5 @@ now=$(date +%s)
 [ "$status" = allowed ] && [ $((now - ts)) -le $MAX_AGE ] || exit 1
 
 echo "$now" > "$RUN/pam-login.tmp" && mv "$RUN/pam-login.tmp" "$RUN/pam-login"
-logger -t proximity-login "password-less login for $PAM_USER via Bluetooth proximity ($PAM_SERVICE)"
+logger -t proximity-unlock "password-less login for $PAM_USER via Bluetooth proximity ($PAM_SERVICE)"
 exit 0

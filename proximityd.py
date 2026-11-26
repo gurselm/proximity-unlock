@@ -10,7 +10,7 @@ within max_password_age_hours. Unlocks happen only when the phone comes back
 (far -> near), each one is logged and shown as a desktop notification, and a
 kill switch file disables everything instantly.
 
-State for the PAM helper goes to /run/proximity-login/state as
+State for the PAM helper goes to /run/proximity-unlock/state as
 "allowed|denied <unix-ts> <reason>".
 
 Subcommands: run (default), calibrate.
@@ -31,13 +31,13 @@ import sys
 import time
 from collections import deque
 
-CONFIG_PATH = os.environ.get("PROXIMITY_CONFIG", "/etc/proximity-login.conf")
-RUN_DIR = os.environ.get("PROXIMITY_RUN_DIR", "/run/proximity-login")
+CONFIG_PATH = os.environ.get("PROXIMITY_CONFIG", "/etc/proximity-unlock.conf")
+RUN_DIR = os.environ.get("PROXIMITY_RUN_DIR", "/run/proximity-unlock")
 STATE_FILE = os.path.join(RUN_DIR, "state")
 LAST_PASSWORD_FILE = os.path.join(RUN_DIR, "last-password")  # tmpfs: gone after reboot
 PAM_LOGIN_FILE = os.path.join(RUN_DIR, "pam-login")  # written by pam-check.sh
-READINGS_FILE = os.path.join(RUN_DIR, "readings")  # live readings, for `proximity-login status`
-GLOBAL_KILL = "/etc/proximity-login.disabled"
+READINGS_FILE = os.path.join(RUN_DIR, "readings")  # live readings, for `proximity-unlock status`
+GLOBAL_KILL = "/etc/proximity-unlock.disabled"
 
 SOL_BLUETOOTH, BT_SECURITY = 274, 4
 SEC_LEVELS = {"medium": 2, "high": 3}  # medium: encrypted; high: + MITM-protected key
@@ -388,7 +388,7 @@ def kill_switch_on(user):
         home = pwd.getpwnam(user).pw_dir
     except KeyError:
         return True
-    return os.path.exists(os.path.join(home, ".config/proximity-login/disabled"))
+    return os.path.exists(os.path.join(home, ".config/proximity-unlock/disabled"))
 
 
 def password_policy(cfg, now):
@@ -639,7 +639,7 @@ class Daemon:
                 if pam is not None and now - pam < 90:
                     log(f"session {sid} started by proximity login")
                     self.pending_notes.append((now + 8, now + 120, "Logged in by Bluetooth proximity",
-                                               "No password was used. Not you? Run: proximity-login disable"))
+                                               "No password was used. Not you? Run: proximity-unlock disable"))
                 else:
                     self.stamp_password(f"new session {sid}", now)
             elif self.sessions[sid] and not locked:
@@ -661,10 +661,10 @@ class Daemon:
                 run(["loginctl", "unlock-session", sid])
                 unlocked.append(sid)
         if unlocked:
-            subprocess.run(["logger", "-t", "proximity-login",
+            subprocess.run(["logger", "-t", "proximity-unlock",
                             f"unlocked session(s) {' '.join(unlocked)} for {self.cfg['user']} (rssi {rssi})"])
             self.pending_notes.append((now, now + 30, "Unlocked by Bluetooth proximity",
-                                       f"{rssi} dBm. Not you? Run: proximity-login disable"))
+                                       f"{rssi} dBm. Not you? Run: proximity-unlock disable"))
 
     def flush_notes(self, now):
         keep = []
