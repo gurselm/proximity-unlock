@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""Bluetooth proximity login/unlock daemon (run as root).
+
+Presence = the bonded phone completes an *encrypted, authenticated* L2CAP
+connection (only the real device holds the link key, so address spoofing and
+replay fail) AND its link RSSI stays above a calibrated threshold.
+
+Policy: proximity only works if a real password was used since boot and
+within max_password_age_hours. Unlocks happen only when the phone comes back
+(far -> near), each one is logged and shown as a desktop notification, and a
+kill switch file disables everything instantly.
+
+State for the PAM helper goes to /run/proximity-login/state as
+"allowed|denied <unix-ts> <reason>".
+
+Subcommands: run (default), calibrate.
+"""
+
+import configparser
+import ctypes
+import os
+import threading
+import pwd
+import re
+import select
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import time
+from collections import deque
+
+CONFIG_PATH = os.environ.get("PROXIMITY_CONFIG", "/etc/proximity-login.conf")
+RUN_DIR = os.environ.get("PROXIMITY_RUN_DIR", "/run/proximity-login")
+STATE_FILE = os.path.join(RUN_DIR, "state")
+LAST_PASSWORD_FILE = os.path.join(RUN_DIR, "last-password")  # tmpfs: gone after reboot
+PAM_LOGIN_FILE = os.path.join(RUN_DIR, "pam-login")  # written by pam-check.sh
+READINGS_FILE = os.path.join(RUN_DIR, "readings")  # live readings, for `proximity-login status`
+GLOBAL_KILL = "/etc/proximity-login.disabled"
+
+SOL_BLUETOOTH, BT_SECURITY = 274, 4
+SEC_LEVELS = {"medium": 2, "high": 3}  # medium: encrypted; high: + MITM-protected key
+MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def run(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+
+
+# ---------------------------------------------------------------- config
+
+def load_config(path=CONFIG_PATH):
+    cp = configparser.ConfigParser()
+    if not cp.read(path):
+        sys.exit(f"cannot read {path}")
+    c = cp["proximity"]
+    cfg = {
+        "device": c.get("device", "").strip().upper(),
+        "user": c.get("user", "").strip(),
+        "security": c.get("security", "high").strip(),
+        "psm": c.getint("psm", 1),
+        "distance": c.get("distance", "ble").strip(),
+        "ble_rssi_threshold": c.getint("ble_rssi_threshold", -50),
+        "ble_window_seconds": c.getfloat("ble_window_seconds", 12),
+        "ble_min_readings": c.getint("ble_min_readings", 2),
+        "ble_away_threshold": c.getint("ble_away_threshold", -50),
+        "ble_away_seconds": c.getfloat("ble_away_seconds", 30),
+        "ble_silent_seconds": c.getfloat("ble_silent_seconds", 120),
+        "watch_device": c.get("watch_device", "").strip().upper(),
+        "watch_link_rssi": c.getboolean("watch_link_rssi", True),
+        "watch_require_unlocked": c.getboolean("watch_require_unlocked", True),
+        "watch_flag_max_age": c.getfloat("watch_flag_max_age", 300),
+        "trace": c.getboolean("trace", False),
+        "rssi_threshold": c.getint("rssi_threshold", 0),
+        "window": c.getint("window", 3),
+        "near_samples": c.getint("near_samples", 2),
+        "far_samples": c.getint("far_samples", 3),
+        "interval": c.getfloat("interval", 2.0),
+        "max_password_age_hours": c.getfloat("max_password_age_hours", 12),
+        "unlock_session": c.getboolean("unlock_session", True),
+        "notify": c.getboolean("notify", True),
+    }
+    cfg["watch_rssi_threshold"] = c.getint("watch_rssi_threshold", cfg["ble_rssi_threshold"])
+    cfg["watch_away_threshold"] = c.getint("watch_away_threshold", cfg["ble_away_threshold"])
+    if cfg["watch_device"] and not MAC_RE.match(cfg["watch_device"]):
+        sys.exit(f"invalid watch_device MAC in {path}: {cfg['watch_device']!r}")
+    if cfg["watch_device"] and cfg["distance"] != "ble":
+        sys.exit("watch_device needs distance = ble")
+    if not MAC_RE.match(cfg["device"]):
+        sys.exit(f"invalid device MAC in {path}: {cfg['device']!r}")
+    if not cfg["user"]:
+        sys.exit(f"no user set in {path}")
+    if cfg["security"] not in SEC_LEVELS:
+        sys.exit("security must be medium or high")
+    if cfg["distance"] not in ("ble", "classic"):
+        sys.exit("distance must be ble or classic")
+    return cfg
+
+
+# ---------------------------------------------------------------- bluetooth
+
+class SecureLink:
+    """Holds an L2CAP channel to the phone that the kernel refuses to open
+    unless the link is authenticated and encrypted with the bonded key."""
+
+    def __init__(self, mac, psm, level):
+        self.mac, self.psm, self.level = mac, psm, level
+        self.sock = None
+        self.last_error = None
+        self._bonded = False
+        self._bond_checked = -1e9
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    def alive(self):
+        if not self.sock:
+            return False
+        try:
+            r, _, x = select.select([self.sock], [], [self.sock], 0)
+            if x:
+                return False
+            if r:  # readable on a channel we never send on = data or hangup
+                data = self.sock.recv(1024, socket.MSG_DONTWAIT)
+                if not data:
+                    return False
+            return True
+        except OSError:
+            return False
+
+    def ensure(self):
+        if self.alive():
+            return True
+        self.close()
+        # Never connect to an unbonded device: a secure connect would start a
+        # pairing request on the phone every cycle.
+        now = time.monotonic()
+        if now - self._bond_checked > 30 or not self._bonded:
+            self._bonded = is_paired(self.mac)
+            self._bond_checked = now
+        if not self._bonded:
+            self.last_error = "device not paired/bonded (pair it with bluetoothctl first)"
+            return False
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+        s.settimeout(8)
+        try:
+            s.setsockopt(SOL_BLUETOOTH, BT_SECURITY, struct.pack("BB", self.level, 0))
+            s.connect((self.mac, self.psm))
+            got = s.getsockopt(SOL_BLUETOOTH, BT_SECURITY, 2)[0]
+            if got < self.level:
+                raise OSError(f"link security {got} < required {self.level}")
+        except OSError as e:
+            self.last_error = str(e)
+            s.close()
+            return False
+        s.setblocking(False)
+        self.sock = s
+        self.last_error = None
+        return True
+
+
+def read_rssi(mac, addr_type=0):
+    """Link RSSI of an existing connection. BR/EDR (addr_type 0) is relative
+    to the controller's 'golden range' (0 = inside it); LE (1 = public) is in
+    dBm. Needs root."""
+    r = run(["btmgmt", "conn-info", "-t", str(addr_type), mac], timeout=5)
+    if not r:
+        return None, None
+    m = re.search(r"RSSI (-?\d+)\s+TX power (-?\d+)", r.stdout)
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+def apple_tlvs(eir):
+    """Apple Continuity messages in BLE advertising data: [(type, bytes)].
+    eir is a list of AD structures (len, ad_type, data...); Apple's are
+    manufacturer data (0xFF) with company ID 0x004C, holding type/len/value
+    messages (e.g. 0x10 Nearby Info). Unofficial, reverse-engineered format."""
+    out, i = [], 0
+    while i < len(eir):
+        n = eir[i]
+        if n == 0 or i + 1 + n > len(eir):
+            break
+        ad_type, data = eir[i + 1], eir[i + 2:i + 1 + n]
+        if ad_type == 0xFF and len(data) >= 2 and data[0] == 0x4C and data[1] == 0x00:
+            j = 2
+            while j + 2 <= len(data):
+                t, ln = data[j], data[j + 1]
+                out.append((t, bytes(data[j + 2:j + 2 + ln])))
+                j += 2 + ln
+        i += 1 + n
+    return out
+
+
+class BleRssi:
+    """Collects RSSI (dBm) of the phone's BLE advertisements.
+
+    Listens on the kernel's mgmt control channel for Device Found events. The
+    kernel already resolves the phone's rotating private addresses to its
+    identity address using the IRK from the LE bond, so we only match the MAC.
+    Needs root and an active LE discovery (see DiscoveryKeeper).
+    """
+
+    MGMT_EV_DEVICE_FOUND = 0x0012
+
+    def __init__(self, mac, keep_seconds=60):
+        self.mac = mac.upper()
+        self.readings = deque()  # (monotonic time, rssi)
+        self.started = time.monotonic()
+        self.apple = None  # (time, rssi, [(type, bytes)]) from the latest Apple advertisement
+        self.keep = keep_seconds
+        self.lock = threading.Lock()
+        self.error = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _open(self):
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+
+        class SockaddrHci(ctypes.Structure):
+            _fields_ = [("family", ctypes.c_ushort), ("dev", ctypes.c_ushort),
+                        ("channel", ctypes.c_ushort)]
+
+        addr = SockaddrHci(socket.AF_BLUETOOTH, 0xFFFF, 3)  # HCI_DEV_NONE, HCI_CHANNEL_CONTROL
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.bind(s.fileno(), ctypes.byref(addr), ctypes.sizeof(addr)) != 0:
+            err = ctypes.get_errno()
+            s.close()
+            raise OSError(err, os.strerror(err))
+        return s
+
+    def _run(self):
+        while True:
+            try:
+                s = self._open()
+                self.error = None
+                while True:
+                    self.handle(s.recv(4096), time.monotonic())
+            except OSError as e:
+                self.error = str(e)
+                time.sleep(5)
+
+    def add(self, rssi, now):
+        with self.lock:
+            self.readings.append((now, rssi))
+            while self.readings and now - self.readings[0][0] > self.keep:
+                self.readings.popleft()
+
+    def handle(self, pkt, now):
+        if len(pkt) < 6 + 14:
+            return
+        opcode, _index, _plen = struct.unpack_from("<HHH", pkt, 0)
+        if opcode != self.MGMT_EV_DEVICE_FOUND:
+            return
+        mac = ":".join(f"{b:02X}" for b in reversed(pkt[6:12]))
+        addr_type, rssi = pkt[12], struct.unpack_from("<b", pkt, 13)[0]
+        if mac != self.mac or addr_type not in (1, 2) or rssi in (127, -127):
+            return
+        self.add(rssi, now)
+        if len(pkt) >= 20:
+            eir_len = struct.unpack_from("<H", pkt, 18)[0]
+            tlvs = apple_tlvs(pkt[20:20 + eir_len])
+            if tlvs:
+                with self.lock:
+                    self.apple = (now, rssi, tlvs)
+
+    def median(self, window_seconds, min_readings, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            vals = [r for t, r in self.readings if now - t <= window_seconds]
+        if len(vals) < min_readings:
+            return None
+        return statistics.median(vals)
+
+    def last(self):
+        with self.lock:
+            return self.readings[-1] if self.readings else None
+
+    def unlocked(self, max_age, now=None):
+        """Watch lock state from its Apple Nearby Info (0x10) flags byte:
+        bit 0x80 is set while the watch is on the wrist and unlocked (seen on
+        this watch and reported by others; unofficial). Returns (True/False/None
+        for unknown, age in seconds)."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            a = self.apple
+        if not a:
+            return None, None
+        nearby = [v for t, v in a[2] if t == 0x10 and len(v) >= 2]
+        age = now - a[0]
+        if not nearby or age > max_age:
+            return None, age
+        return bool(nearby[0][1] & 0x80), age
+
+    def recent(self, n, window_seconds, now=None):
+        """The last n readings, if all of them are from the last window_seconds."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            vals = [r for t, r in list(self.readings)[-n:] if now - t <= window_seconds]
+        return vals if len(vals) == n else None
+
+    def since(self, t):
+        """Readings newer than monotonic time t."""
+        with self.lock:
+            return [(ts, r) for ts, r in self.readings if ts > t]
+
+    def count(self, window_seconds, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            return sum(1 for t, _ in self.readings if now - t <= window_seconds)
+
+
+class DiscoveryKeeper:
+    """Keeps a BlueZ LE discovery session open so advertisements are reported."""
+
+    def __init__(self):
+        self.bus = None
+        self.error = None
+
+    def ensure(self):
+        try:
+            import dbus
+            if self.bus is None:
+                self.bus = dbus.SystemBus()
+            obj = self.bus.get_object("org.bluez", "/org/bluez/hci0")
+            props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+            if props.Get("org.bluez.Adapter1", "Discovering"):
+                return True
+            ad = dbus.Interface(obj, "org.bluez.Adapter1")
+            ad.SetDiscoveryFilter({"Transport": "le", "DuplicateData": dbus.Boolean(True)})
+            ad.StartDiscovery()
+            self.error = None
+            return True
+        except Exception as e:  # bluetoothd restarting, adapter off, ...
+            self.error = str(e)
+            self.bus = None
+            return False
+
+
+def is_paired(mac):
+    r = run(["bluetoothctl", "info", mac])
+    return bool(r and re.search(r"^\s*Paired: yes", r.stdout, re.M)
+                and re.search(r"^\s*Bonded: yes", r.stdout, re.M))
+
+
+# ---------------------------------------------------------------- sessions / policy
+
+def read_ts(path):
+    try:
+        with open(path) as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def write_atomic(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def boot_time():
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("btime "):
+                return int(line.split()[1])
+    return 0
+
+
+def kill_switch_on(user):
+    if os.path.exists(GLOBAL_KILL):
+        return True
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return True
+    return os.path.exists(os.path.join(home, ".config/proximity-login/disabled"))
+
+
+def password_policy(cfg, now):
+    """Returns (ok, reason)."""
+    last = read_ts(LAST_PASSWORD_FILE)
+    if last is None or last < boot_time():
+        return False, "no-password-since-boot"
+    if now - last > cfg["max_password_age_hours"] * 3600:
+        return False, "password-too-old"
+    return True, "ok"
+
+
+def graphical_sessions(user):
+    """{session_id: locked_bool} for the user's local graphical sessions."""
+    r = run(["loginctl", "list-sessions", "--no-legend"])
+    out = {}
+    if not r or r.returncode != 0:
+        return out
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[2] != user:
+            continue
+        sid = parts[0]
+        p = run(["loginctl", "show-session", sid, "-p", "Type", "-p", "LockedHint",
+                 "-p", "Remote", "-p", "State"])
+        if not p:
+            continue
+        props = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+        if props.get("Type") in ("wayland", "x11") and props.get("Remote") == "no" \
+                and props.get("State") != "closing":
+            out[sid] = props.get("LockedHint") == "yes"
+    return out
+
+
+def notify(cfg, title, body):
+    log(f"notify: {title} - {body}")
+    if not cfg["notify"]:
+        return True
+    try:
+        uid = pwd.getpwnam(cfg["user"]).pw_uid
+    except KeyError:
+        return False
+    bus = f"/run/user/{uid}/bus"
+    if not os.path.exists(bus):
+        return False
+    r = run(["runuser", "-u", cfg["user"], "--", "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}",
+             "notify-send", "-a", "Proximity Login", "-i", "bluetooth", "-u", "normal",
+             title, body], timeout=10)
+    return bool(r and r.returncode == 0)
+
+
+class Daemon:
+    def __init__(self, cfg, now=time.time):
+        self.cfg = cfg
+        self.now = now
+        self.link = SecureLink(cfg["device"], cfg["psm"], SEC_LEVELS[cfg["security"]])
+        self.rssi = deque(maxlen=cfg["window"])
+        self.near_run = 0
+        self.far_run = cfg["far_samples"]
+        self.far_since = None
+        self.far_why = ""
+        self.readings_note = []
+        self.silent_gone = False  # silence already lasted ble_silent_seconds: gone now
+        self.present = False
+        self.seen_away = False  # unlock only after the phone was really seen away
+        self.sessions = None  # unknown until first poll; pre-existing ones are ignored
+        self.our_unlocks = {}  # sid -> time we unlocked it
+        self.pending_notes = []  # (due_time, deadline, title, body)
+        self.ble = self.disc = self.watch = None
+        self.dist_src = None  # "watch" or "iPhone" when a watch is configured
+        self.trace_t = time.monotonic()  # advertisements already traced
+        self.steps = 0
+        if cfg["distance"] == "ble":
+            self.ble = BleRssi(cfg["device"])
+            self.disc = DiscoveryKeeper()
+            if cfg["watch_device"]:
+                self.watch = BleRssi(cfg["watch_device"])
+
+    # --- presence
+    def sample(self):
+        """Returns (near, rssi, far). Identity always comes from the secure
+        classic link; distance from BLE advertisements or classic link RSSI.
+        In BLE mode "far" is stricter than "not near": readings between the
+        away and near thresholds count as neither, so presence doesn't flap.
+        A pocketed or locked iPhone may stop advertising for a while, so a gap
+        in readings only counts as far once it lasts ble_silent_seconds."""
+        self.far_why, self.silent_gone = "", False
+        self.readings_note = []
+        if not self.link.ensure():
+            self.readings_note.append(f"secure link to iPhone: down ({self.link.last_error})")
+            self.rssi.append(None)
+            self.far_why = "secure link lost"
+            return False, None, True
+        if self.ble:
+            # Identity always comes from the iPhone's secure link above (BLE
+            # advertisements can be recorded and replayed). Distance comes from
+            # the watch when one is set and heard, so the phone can stay on the
+            # desk; otherwise from the iPhone.
+            phone = self.ble_eval(
+                self.ble, "iPhone", self.cfg["ble_rssi_threshold"], self.cfg["ble_away_threshold"])
+            if self.watch:
+                if self.cfg["watch_link_rssi"] and hasattr(self.watch, "add"):
+                    # The watch keeps an LE connection to the laptop (it bonded
+                    # as a heart-rate strap). Its link RSSI is in dBm like the
+                    # advertisements but available every sample, not every ~6 s.
+                    conn, _ = read_rssi(self.cfg["watch_device"], 1)
+                    if conn is not None and conn not in (127, -127):
+                        self.watch.add(conn, time.monotonic())
+                watch = self.ble_eval(self.watch, "watch", self.cfg["watch_rssi_threshold"],
+                                      self.cfg["watch_away_threshold"])
+                wsilent = watch[3]
+                unlocked, age = self.watch.unlocked(self.cfg["watch_flag_max_age"])
+                self.readings_note.append(
+                    "watch lock: " + {True: "unlocked", False: "LOCKED", None: "unknown"}[unlocked]
+                    + (f" (flag {age:.0f}s old)" if age is not None else ""))
+                # A locked (or unknown) watch can't vouch for you: it may be off
+                # someone's wrist. It still measures distance (so walking off
+                # with it counts as away), but it never counts as near.
+                usable = not self.cfg["watch_require_unlocked"] or unlocked is True
+                if self.watch.last() is not None and not wsilent:
+                    src = "watch"
+                elif self.dist_src == "watch" and not self.present:
+                    # The watch left with you and is out of range. Stay on the
+                    # watch so the phone left on the desk can't unlock before
+                    # an unlocked watch comes back.
+                    src = "watch"
+                else:
+                    # Never heard yet, or went quiet while you were here
+                    # (taken off and out of battery, ...): fall back to the iPhone.
+                    src = "iPhone"
+                if src == "watch" and not usable:
+                    watch = (False, None, watch[2], watch[3], watch[4])
+                if src != self.dist_src and self.dist_src is not None:
+                    log(f"distance now from {src}")
+                self.dist_src = src
+                self.readings_note.append(f"distance from: {src}")
+                near, rssi, far, silent, why = watch if src == "watch" else phone
+            else:
+                near, rssi, far, silent, why = phone
+            self.silent_gone = silent
+            if far:
+                self.far_why = why
+            return near, rssi, far
+        rssi, tx = read_rssi(self.cfg["device"])
+        self.rssi.append(rssi)
+        vals = [v for v in self.rssi if v is not None]
+        if len(vals) < len(self.rssi):  # any failed reading in window = not near
+            return False, rssi, True
+        near = statistics.median(vals) >= self.cfg["rssi_threshold"]
+        return near, rssi, not near
+
+    def ble_eval(self, ble, label, near_thr, away_thr):
+        """Returns (near, rssi label, far, silent_gone, why) for one BLE device.
+        Near: the latest ble_min_readings readings are all at or above the
+        threshold (reacts within a couple of advertisements when you sit down).
+        Far: the median over ble_window_seconds (slow on purpose)."""
+        rssi = ble.median(self.cfg["ble_window_seconds"], self.cfg["ble_min_readings"])
+        if hasattr(ble, "recent"):
+            latest = ble.recent(self.cfg["ble_min_readings"], self.cfg["ble_window_seconds"])
+            near = latest is not None and min(latest) >= near_thr
+            near_rssi = min(latest) if near else rssi
+        else:  # test doubles
+            near, near_rssi = rssi is not None and rssi >= near_thr, rssi
+        last = ble.last()
+        n = ble.count(self.cfg["ble_window_seconds"]) if hasattr(ble, "count") else "?"
+        self.readings_note.append(
+            f"{label}: median {rssi if rssi is not None else '-'} dBm (need >= {near_thr}, away < {away_thr}), "
+            f"{n} readings in {self.cfg['ble_window_seconds']:.0f}s, last "
+            + (f"{last[1]} dBm {time.monotonic() - last[0]:.0f}s ago" if last else "never"))
+        if rssi is None:
+            # Too few readings for a median (devices advertise every few seconds).
+            # Near still needs a median, but judge "far" by the last reading, so a
+            # short gap doesn't reset the away countdown while walking off.
+            # Silence counts from the last reading, or from startup if none yet,
+            # so a fresh start doesn't look like "away" (which would arm an unlock).
+            since = last[0] if last else getattr(ble, "started", time.monotonic())
+            gap = time.monotonic() - since
+            if gap >= self.cfg["ble_silent_seconds"]:
+                why = f"{label}: no BLE readings for {gap:.0f}s"
+                return False, None, True, True, why
+            if last is None:
+                return False, None, False, False, f"{label}: no readings yet"
+            return False, None, last[1] < away_thr, False, f"{label}: last rssi {last[1]} ({gap:.0f}s ago)"
+        return (near, f"{label} {near_rssi}", rssi < away_thr, False,
+                f"{label}: median rssi {rssi}")
+
+    def trace_away(self):
+        """trace = yes: while away, log every new watch reading (advertisements
+        and link RSSI), to see how quickly a return shows up."""
+        if not hasattr(self.watch, "since"):
+            return
+        new = self.watch.since(self.trace_t)
+        if new:
+            self.trace_t = new[-1][0]
+            log("away trace: watch " + " ".join(str(r) for _, r in new))
+
+    def update_presence(self, near, far, now):
+        """Hysteresis. Near needs near_samples in a row. Away needs "far"
+        continuously for ble_away_seconds (BLE) or far_samples in a row
+        (classic). Returns True on an away->near edge, but only once the
+        phone has actually been seen away. After a (re)start the first "near"
+        never unlocks, so restarting the daemon at the desk can't unlock a
+        locked screen."""
+        self.near_run = self.near_run + 1 if near else 0
+        if far:
+            self.far_run += 1
+            if self.far_since is None:
+                self.far_since = now
+                if self.present:
+                    log(f"may be leaving: {self.far_why}")
+        else:
+            if self.present and self.far_since is not None:
+                log(f"still here after {now - self.far_since:.0f}s")
+            self.far_run, self.far_since = 0, None
+        if not self.present and self.near_run >= self.cfg["near_samples"]:
+            self.present = True
+            edge, self.seen_away = self.seen_away, False
+            log("device near" if edge else "device near (not seen away since start: no unlock)")
+            return edge
+        if far:
+            if self.ble:
+                gone = self.silent_gone or now - self.far_since >= self.cfg["ble_away_seconds"]
+            else:
+                gone = self.far_run >= self.cfg["far_samples"]
+            if gone and not self.seen_away:
+                self.seen_away = True
+                if self.present:
+                    log(f"device away ({self.far_why})")
+                else:
+                    log(f"device confirmed away ({self.far_why})")
+                self.present = False
+        return False
+
+    # --- sessions: learn about real password authentications
+    def track_sessions(self, now):
+        cur = graphical_sessions(self.cfg["user"])
+        if self.sessions is None:
+            self.sessions = cur
+            return
+        for sid, locked in cur.items():
+            if sid not in self.sessions:
+                pam = read_ts(PAM_LOGIN_FILE)
+                if pam is not None and now - pam < 90:
+                    log(f"session {sid} started by proximity login")
+                    self.pending_notes.append((now + 8, now + 120, "Logged in by Bluetooth proximity",
+                                               "No password was used. Not you? Run: proximity-login disable"))
+                else:
+                    self.stamp_password(f"new session {sid}", now)
+            elif self.sessions[sid] and not locked:
+                t = self.our_unlocks.pop(sid, None)
+                if t is None or now - t > 30:
+                    self.stamp_password(f"session {sid} unlocked", now)
+        self.sessions = cur
+
+    def stamp_password(self, why, now):
+        log(f"password authentication observed ({why})")
+        write_atomic(LAST_PASSWORD_FILE, f"{int(now)}\n")
+
+    def do_unlock(self, now, rssi):
+        unlocked = []
+        for sid, locked in (self.sessions or {}).items():
+            if locked:
+                log(f"unlocking session {sid}")
+                self.our_unlocks[sid] = now
+                run(["loginctl", "unlock-session", sid])
+                unlocked.append(sid)
+        if unlocked:
+            subprocess.run(["logger", "-t", "proximity-login",
+                            f"unlocked session(s) {' '.join(unlocked)} for {self.cfg['user']} (rssi {rssi})"])
+            self.pending_notes.append((now, now + 30, "Unlocked by Bluetooth proximity",
+                                       f"{rssi} dBm. Not you? Run: proximity-login disable"))
+
+    def flush_notes(self, now):
+        keep = []
+        for due, deadline, title, body in self.pending_notes:
+            if now < due:
+                keep.append((due, deadline, title, body))
+            elif not notify(self.cfg, title, body) and now < deadline:
+                keep.append((now + 5, deadline, title, body))
+        self.pending_notes = keep
+
+    # --- main step
+    def step(self):
+        now = self.now()
+        if self.disc and self.steps % 10 == 0 and not self.disc.ensure():
+            log(f"cannot start LE discovery: {self.disc.error}")
+        self.steps += 1
+        self.track_sessions(now)
+        if kill_switch_on(self.cfg["user"]):
+            self.link.close()
+            # Not "seen away": turning the switch off at the desk mustn't unlock.
+            self.present, self.near_run, self.far_since = False, 0, None
+            write_atomic(STATE_FILE, f"denied {int(now)} disabled\n")
+            return
+        near, rssi, far = self.sample()
+        edge = self.update_presence(near, far, now)
+        if self.watch and not self.present and self.cfg["trace"]:
+            self.trace_away()
+        if self.ble:
+            write_atomic(READINGS_FILE, "".join(f"{line}\n" for line in self.readings_note)
+                         + f"presence: {'near' if self.present else 'away'}"
+                         + (f", leaving for {now - self.far_since:.0f}s ({self.far_why})"
+                            if self.present and self.far_since is not None else "") + "\n")
+        ok, reason = password_policy(self.cfg, now)
+        allowed = self.present and ok
+        if not self.present:
+            reason = "away" if self.link.sock else f"no-secure-link"
+        write_atomic(STATE_FILE, f"{'allowed' if allowed else 'denied'} {int(now)} {reason}\n")
+        if edge and allowed and self.cfg["unlock_session"]:
+            self.do_unlock(now, rssi)
+        elif edge and not ok:
+            log(f"near but not unlocking: {reason}")
+        self.flush_notes(now)
+
+    def loop(self):
+        write_atomic(STATE_FILE, f"denied {int(self.now())} starting\n")
+        while True:
+            try:
+                self.step()
+            except Exception as e:  # never die; a stale state file means "denied"
+                log(f"error: {e!r}")
+            time.sleep(self.cfg["interval"])
+
+
+# ---------------------------------------------------------------- entry points
+
+def calibrate(cfg):
+    print(f"Calibrating {cfg['device']}: move the phone to the distance where it should\n"
+          f"start counting as near and note the RSSI. Ctrl-C to stop.\n")
+    link = SecureLink(cfg["device"], cfg["psm"], SEC_LEVELS[cfg["security"]])
+    if cfg["distance"] == "ble":
+        ble, disc = BleRssi(cfg["device"]), DiscoveryKeeper()
+        watch = BleRssi(cfg["watch_device"]) if cfg["watch_device"] else None
+        print("Distance source: BLE advertisements (dBm). Readings arrive every few seconds.\n")
+        n = 0
+        while True:
+            if n % 10 == 0 and not disc.ensure():
+                print(f"LE discovery error: {disc.error}")
+            n += 1
+            secure = link.ensure()
+            last = ble.last()
+            age = f"{time.monotonic() - last[0]:4.0f}s ago" if last else "never"
+            med = ble.median(cfg["ble_window_seconds"], cfg["ble_min_readings"])
+            near = secure and med is not None and med >= cfg["ble_rssi_threshold"]
+            print(f"secure link {'ok ' if secure else 'NO '} last ble rssi "
+                  f"{last[1] if last else '-':>4} ({age})  median {med if med is not None else '-':>5}  "
+                  f"{'NEAR' if near else 'far '} (threshold {cfg['ble_rssi_threshold']})"
+                  + (f"  [{ble.error}]" if ble.error else ""))
+            if watch:
+                last = watch.last()
+                age = f"{time.monotonic() - last[0]:4.0f}s ago" if last else "never"
+                med = watch.median(cfg["ble_window_seconds"], cfg["ble_min_readings"])
+                wnear = med is not None and med >= cfg["watch_rssi_threshold"]
+                print(f"     watch            last ble rssi {last[1] if last else '-':>4} ({age})  "
+                      f"median {med if med is not None else '-':>5}  {'NEAR' if wnear else 'far '} "
+                      f"(threshold {cfg['watch_rssi_threshold']})")
+            time.sleep(1)
+    win = deque(maxlen=cfg["window"])
+    while True:
+        if not link.ensure():
+            print(f"no secure link: {link.last_error}")
+            win.clear()
+        else:
+            rssi, tx = read_rssi(cfg["device"])
+            if rssi is not None:
+                win.append(rssi)
+            med = statistics.median(win) if win else None
+            print(f"rssi {rssi:>4}  median {med}  local tx power {tx}  "
+                  f"{'NEAR' if med is not None and med >= cfg['rssi_threshold'] else 'far'} "
+                  f"(threshold {cfg['rssi_threshold']})")
+        time.sleep(1)
+
+
+NEARBY_FLAG_NAMES = {0x80: "0x80 auto-unlock?/unlocked?", 0x40: "0x40 auto-unlock-watch?",
+                     0x20: "0x20 watch-locked?", 0x10: "0x10 auth-tag", 0x08: "0x08 ?",
+                     0x04: "0x04 wifi", 0x02: "0x02 4-byte-tag", 0x01: "0x01 ?"}
+
+
+def describe_nearby(v):
+    if len(v) < 2:
+        return f"nearby {v.hex()}"
+    st, fl = v[0], v[1]
+    names = ",".join(name.split()[0] for bit, name in NEARBY_FLAG_NAMES.items() if fl & bit)
+    return (f"status 0x{st:02x} (hi {st >> 4:x} action 0x{st & 0xF:x})  "
+            f"flags 0x{fl:02x} {fl:08b} [{names}]  tag {v[2:].hex()}")
+
+
+def watch_flags(cfg):
+    """Experiment: print the watch's Apple Nearby Info bytes whenever they
+    change. Type a note and press Enter to mark what you just did."""
+    if not cfg["watch_device"]:
+        sys.exit("no watch_device in config")
+    ble, disc = BleRssi(cfg["watch_device"]), DiscoveryKeeper()
+    print(f"Watching Apple advertisement data from {cfg['watch_device']}.\n"
+          "Type a note (e.g. 'off wrist', 'on wrist', 'unlocked') and press Enter to mark it. Ctrl-C to stop.\n")
+    last_key, last_t, n = None, None, 0
+    while True:
+        if n % 20 == 0 and not disc.ensure():
+            print(f"LE discovery error: {disc.error}")
+        n += 1
+        r, _, _ = select.select([sys.stdin], [], [], 0.5)
+        stamp = time.strftime("%H:%M:%S")
+        if r:
+            note = sys.stdin.readline().strip()
+            print(f"{stamp}  ---- NOTE: {note}", flush=True)
+        a = ble.apple
+        if a and a[0] != last_t:
+            last_t = a[0]
+            _, rssi, tlvs = a
+            nearby = [v for t, v in tlvs if t == 0x10]
+            key = (nearby[0][:2] if nearby else None, tuple(t for t, _ in tlvs))
+            if key != last_key:
+                last_key = key
+                others = " ".join(f"{t:02x}:{v.hex()}" for t, v in tlvs if t != 0x10)
+                print(f"{stamp}  rssi {rssi:>4}  " + (describe_nearby(nearby[0]) if nearby else "no nearby info")
+                      + (f"  other: {others}" if others else ""), flush=True)
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("must run as root")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    cfg = load_config()
+    if not is_paired(cfg["device"]):
+        log(f"warning: {cfg['device']} is not paired")
+    if cmd == "watch-flags":
+        try:
+            watch_flags(cfg)
+        except KeyboardInterrupt:
+            pass
+        return
+    if cmd == "calibrate":
+        try:
+            calibrate(cfg)
+        except KeyboardInterrupt:
+            pass
+        return
+    dist = (f"ble rssi>={cfg['ble_rssi_threshold']}dBm" if cfg["distance"] == "ble"
+            else f"classic rssi>={cfg['rssi_threshold']}")
+    if cfg["watch_device"]:
+        dist += f", watch {cfg['watch_device']} rssi>={cfg['watch_rssi_threshold']}dBm"
+    log(f"watching {cfg['device']} for {cfg['user']} (security={cfg['security']}, "
+        f"{dist}, password every {cfg['max_password_age_hours']}h)")
+    Daemon(cfg).loop()
+
+
+if __name__ == "__main__":
+    main()

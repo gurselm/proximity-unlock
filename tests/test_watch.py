@@ -1,0 +1,116 @@
+import os, sys, tempfile
+HERE = os.path.dirname(os.path.abspath(__file__))
+import atexit, shutil
+os.environ["PROXIMITY_RUN_DIR"] = tempfile.mkdtemp(prefix="proximity-test-")
+atexit.register(shutil.rmtree, os.environ["PROXIMITY_RUN_DIR"], True)
+sys.path.insert(0, os.path.dirname(HERE))
+import os, sys, time
+import proximityd as p
+ok = []
+def check(n, c): ok.append(c); print(("PASS " if c else "FAIL ") + n)
+vals, silent, lastv, unl_state = {}, {}, {}, {}
+class FakeBle:
+    def __init__(self, mac): self.mac = mac; vals[mac] = None; silent[mac] = 0; lastv[mac] = None; unl_state[mac] = True
+    def unlocked(self, max_age): return (unl_state[self.mac], 1)
+    def median(self, w, m): return vals[self.mac]
+    def last(self):
+        return None if lastv[self.mac] is None else (time.monotonic() - silent[self.mac], lastv[self.mac])
+class FakeDisc:
+    def ensure(self): return True
+p.BleRssi, p.DiscoveryKeeper = FakeBle, FakeDisc
+secure = [True]
+p.SecureLink.ensure = lambda self: secure[0]
+clock = [3_000_000.0]; sess = {"3": False}; unl = []
+p.boot_time = lambda: 2_999_000
+p.kill_switch_on = lambda u: False
+p.graphical_sessions = lambda u: dict(sess)
+p.notify = lambda *a: True
+def fake_run(cmd, timeout=10):
+    if cmd[:2] == ["loginctl", "unlock-session"]: unl.append(cmd[2]); sess[cmd[2]] = False
+p.run = fake_run; p.subprocess.run = lambda *a, **k: None
+cfg = p.load_config(os.path.join(HERE, "conf_watch"))
+PH, W = cfg["device"], cfg["watch_device"]
+check("watch thresholds loaded", cfg["watch_rssi_threshold"] == -45 and cfg["watch_away_threshold"] == cfg["ble_away_threshold"])
+os.makedirs(p.RUN_DIR, exist_ok=True); p.write_atomic(p.LAST_PASSWORD_FILE, f"{int(clock[0])}\n")
+
+def run_for(seconds, ph, w):
+    """ph/w: rssi (reading arrives), or None (no reading this step)."""
+    for _ in range(int(seconds / 2)):
+        for mac, v in ((PH, ph), (W, w)):
+            vals[mac] = v
+            if v is None: silent[mac] += 2
+            else: silent[mac], lastv[mac] = 0, v
+        d.step(); clock[0] += 2
+
+d = p.Daemon(cfg, now=lambda: clock[0])
+run_for(10, -35, None)
+check("watch not heard yet -> iPhone decides, near", d.present and d.dist_src == "iPhone")
+run_for(6, -35, -40)
+check("watch heard -> watch decides", d.dist_src == "watch" and d.present)
+
+# phone stays on the desk, you walk off with the watch
+sess["3"] = True
+run_for(40, -33, -65)
+check("watch away 40s, phone on desk -> away", not d.present)
+run_for(200, -33, None)
+check("watch out of range 200s, phone on desk -> stays away, no unlock", not d.present and not unl)
+run_for(6, -33, -40)
+check("watch comes back -> unlocks", unl == ["3"] and not sess["3"])
+
+# watch says near but it's only the watch: someone at the desk with your phone, you away
+sess["3"] = True
+run_for(40, -33, -65)
+run_for(30, -30, -62)
+check("stranger at desk next to phone, watch still away -> stays locked", len(unl) == 1 and sess["3"])
+run_for(6, -33, -40); sess["3"] = False
+
+# locked at desk, watch on wrist, phone in pocket reading weak -> stays locked
+sess["3"] = True
+run_for(60, -60, -42)
+check("locked at desk, phone weak in pocket, watch near -> stays locked", len(unl) == 2 and sess["3"])
+sess["3"] = False
+
+# watch taken off (goes silent) while at desk -> phone takes over
+run_for(130, -35, None)
+check("watch silent while here -> iPhone decides, still near", d.dist_src == "iPhone" and d.present)
+sess["3"] = True
+run_for(40, -60, None)
+check("then phone walks away -> away", not d.present)
+run_for(6, -35, None)
+check("phone comes back (no watch) -> unlocks", len(unl) == 3)
+
+# --- watch lock state (watch_require_unlocked defaults to yes)
+check("require_unlocked defaults on", cfg["watch_require_unlocked"] is True)
+run_for(10, -35, -40)                       # watch back on, unlocked, at the desk
+check("unlocked watch heard again -> watch decides", d.dist_src == "watch" and d.present)
+n = len(unl)
+unl_state[W] = False; run_for(6, -35, -42)   # taken off at the desk (locks)
+check("watch locks while here -> still watch distance, still near", d.dist_src == "watch" and d.present)
+# what the user did: walk off carrying the locked watch, come back, unlock it
+sess["3"] = True
+run_for(40, -55, -65)
+check("walk away with locked watch (phone weak in pocket) -> away", not d.present)
+run_for(10, -45, -42)
+check("back at desk, watch still locked -> stays locked", sess["3"] and len(unl) == n)
+unl_state[W] = True; run_for(4, -45, -42)
+check("unlock the watch at the desk -> unlocks", len(unl) == n + 1 and not sess["3"])
+n = len(unl)
+unl_state[W] = True; run_for(6, -35, -42); sess["3"] = True
+run_for(40, -33, -65)                        # walk off with the watch, phone on desk
+check("walk away with watch -> away", not d.present)
+unl_state[W] = False; run_for(30, -33, -62)   # take the watch off while away (locks)
+check("watch locked while away, phone on desk -> stays away and locked", not d.present and sess["3"] and len(unl) == n)
+run_for(20, -33, -40)                        # someone brings the locked watch to the desk
+check("locked watch brought to desk -> no unlock", not d.present and sess["3"] and len(unl) == n)
+unl_state[W] = True; run_for(4, -33, -40)    # you're back and unlock the watch
+check("watch unlocked at desk -> unlocks", len(unl) == n + 1 and not sess["3"])
+sess["3"] = True; unl_state[W] = None; run_for(40, -33, -65); run_for(10, -33, -40)
+check("watch lock state unknown -> can't unlock", sess["3"] and len(unl) == n + 1)
+sess["3"] = False
+unl_state[W] = True; run_for(4, -35, -40)
+
+# no secure link -> never near, whatever the watch says
+sess["3"] = True; secure[0] = False; n = len(unl)
+run_for(40, -30, -30)
+check("watch near but no iPhone secure link -> away, locked", not d.present and sess["3"] and len(unl) == n)
+sys.exit(0 if all(ok) else 1)

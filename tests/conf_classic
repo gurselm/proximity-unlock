@@ -1,0 +1,47 @@
+[proximity]
+# Classic Bluetooth address of the paired iPhone (Settings > General > About > Bluetooth)
+device = AA:BB:CC:DD:EE:FF
+# Local user allowed to log in / be unlocked by proximity
+user = tester
+
+# Link security the kernel must establish before the phone counts as present.
+# high   = encrypted + MITM-protected bond (iPhone numeric-comparison pairing)
+# medium = encrypted bond (use only if "high" never connects)
+security = high
+# L2CAP channel used for the check (1 = SDP, which iPhones accept; no audio/data
+# profile is opened). The kernel still enforces the security level above.
+psm = 1
+
+# Where distance comes from (identity always comes from the secure link above):
+# ble     = RSSI in dBm of the phone's BLE advertisements. Needs the one-time LE bond
+#           from le-pair-helper.py so the kernel can resolve its private addresses.
+# classic = classic link RSSI (coarse: on many controllers it is 0 out to several metres)
+distance = classic
+# Run `proximity-login calibrate` at the distance you want and set this (dBm, e.g. -45)
+ble_rssi_threshold = -50
+# Median over BLE readings from the last N seconds (iPhones advertise every few seconds)
+ble_window_seconds = 12
+ble_min_readings = 2
+# The phone only counts as gone after readings stay below this (or stop) for
+# ble_away_seconds. Readings between the two thresholds keep the current state,
+# so a pocketed/locked phone that reads a bit weaker doesn't flip to "away".
+ble_away_threshold = -50
+ble_away_seconds = 30
+
+# distance = classic only: link RSSI relative to the controller's "golden range"
+# (0 = strong, negative = weaker)
+rssi_threshold = 0
+# Median over this many samples
+window = 3
+# Consecutive near samples before the phone counts as near, far samples before away
+near_samples = 2
+far_samples = 3
+# Seconds between samples
+interval = 2
+
+# Proximity only works if your real password was used since boot and within this many hours
+max_password_age_hours = 12
+# Unlock the locked desktop session when the phone comes back (far -> near)
+unlock_session = yes
+# Desktop notification on every proximity unlock/login
+notify = yes
