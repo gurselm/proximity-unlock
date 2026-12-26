@@ -59,14 +59,22 @@ def steps(n):
     for _ in range(n): d.step(); clock[0] += 2
 steps(5)
 check("at the desk -> present (no unlock after start)", d.present and not unl)
-sess["3"] = True                               # lid closed: screen locks, laptop sleeps 10 s
-slept[0] += 10; steps(3)
-check("short sleep at the desk -> still present, stays locked", d.present and sess["3"] and not unl)
+sess["3"] = True; steps(3)                     # Meta+L at the desk, no sleep
+check("locked at the desk without sleep -> stays locked", d.present and sess["3"] and not unl)
+FakeBle.clear = lambda self: cleared.append(1); cleared = []
+slept[0] += 3.5; FakeBle.val = -70; steps(3)   # lid closed 3.5 s, but the watch isn't near
+check("short sleep, not near afterwards -> stays locked", sess["3"] and not unl)
+check("readings from before the sleep are dropped", cleared == [1])
+FakeBle.val = -33; steps(3)
+check("short sleep, near afterwards -> unlocks", unl == ["3"] and not sess["3"])
+sess["3"] = True; steps(5)
+check("...only once: locking again at the desk stays locked", unl == ["3"] and sess["3"])
+unl.clear()
 calls = FakeDisc.calls
 slept[0] += 3600; clock[0] += 3600; steps(1)   # lunch: an hour asleep, back at the desk
 check("resume re-checks LE discovery right away", FakeDisc.calls > calls)
 steps(2)
-check("long sleep counts as away -> unlocks when you're back", unl == ["3"] and not sess["3"])
+check("long sleep -> away -> unlocks when you're back", unl == ["3"] and not sess["3"])
 cfg["sleep_counts_as_away"] = False; sess["3"] = True
 slept[0] += 3600; clock[0] += 3600; steps(3)
 check("sleep_counts_as_away = no -> stays locked", sess["3"] and unl == ["3"])
@@ -79,4 +87,17 @@ d.disc_ok = False; c1 = FakeDisc.calls; steps(3)
 check("failing discovery -> retried every step", FakeDisc.calls - c1 == 3)
 FakeDisc.ok = True; steps(1); c2 = FakeDisc.calls; steps(4)
 check("once it works -> back to every 10th step", d.disc_ok and FakeDisc.calls - c2 <= 1)
+# the log names what blocks an unlock
+logs = []; real_log = p.log; p.log = logs.append
+p.SecureLink.ensure = lambda self: False
+sess["3"] = True; slept[0] += 600; clock[0] += 600; steps(3)
+check("after resume: logs the blocker once", sum("waiting: iPhone secure link down" in l for l in logs) == 1)
+sess["3"] = False; steps(1)
+check("password while not near -> logs why", any(l.startswith("password was needed: iPhone secure link down") for l in logs))
+p.SecureLink.ensure = lambda self: True
+FakeBle.val = -70; steps(2)
+check("blocker changes -> logged again", any("waiting: iPhone signal weak" in l for l in logs))
+FakeBle.val = -33; steps(3); n = len(logs); steps(3)
+check("near -> nothing more to log", d.present and not any("waiting" in l for l in logs[n:]))
+p.log = real_log
 sys.exit(0 if all(ok) else 1)

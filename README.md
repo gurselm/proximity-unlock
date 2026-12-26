@@ -39,8 +39,19 @@ can be recorded and replayed. This project:
 
 ## How it decides
 
-**Identity** always comes from the iPhone's secure link (above). Without it, nothing
-unlocks.
+**Identity** comes from the iPhone's secure link (above). Without it, nothing unlocks,
+unless you turn on `watch_identity`.
+
+**Watch alone (`watch_identity = yes`, off by default):** when the iPhone isn't
+reachable, the watch's LE connection can prove identity instead. The kernel must report
+that connection as encrypted, which takes the key stored when the watch was paired, so
+copying the watch's address or advertisements isn't enough. Distance then comes only
+from that connection's signal. It's weaker than the default:
+
+- one device is enough instead of two;
+- the watch was paired without a confirmation code ("Just Works");
+- the "unlocked" flag is an unencrypted advertisement, so a skilled thief with your
+  locked watch could fake it.
 
 **Distance** comes from BLE signal strength (RSSI, in dBm):
 
@@ -74,10 +85,10 @@ unlocks.
 - **Unlock only on a return** (away → near). Locking the screen at the desk keeps it
   locked. After the daemon starts (boot, restart, reinstall) it must see you away once
   before it unlocks anything, and turning a kill switch off doesn't count as away.
-- **Sleep:** a suspend longer than `ble_away_seconds` counts as being away
-  (`sleep_counts_as_away`), since the daemon couldn't watch while asleep: close the lid,
-  go out, come back and open it, and it unlocks once you're near. On resume it restarts
-  scanning and reconnects right away. Reading ages use a clock that keeps counting
+- **Sleep:** any suspend counts as being away (`sleep_counts_as_away`), however short:
+  open the lid with your devices near and it unlocks, based only on readings from after
+  the resume. So if someone else opens the lid while you're right next to the computer,
+  it unlocks too. On resume it restarts scanning and reconnects right away. Reading ages use a clock that keeps counting
   during sleep, so readings from before a suspend never look fresh.
 - **Connections are retried in the background** (the iPhone's secure link and the
   watch's LE link), so a slow connect attempt while a device is out of range never
@@ -189,9 +200,16 @@ password:
 - **The watch lock flag is unprotected** and reverse-engineered. It's an extra check,
   not identity. If a watchOS update breaks it, set `watch_require_unlocked = no` and
   look at `proximity-unlock watch-flags`.
-- **iPhone audio:** while the link is up, the iPhone may offer the computer as an audio
-  device. If it does, turn off audio for the computer in the iPhone's Bluetooth
-  settings.
+- **iPhone audio:** while the link is up, the iPhone may play its sound through the
+  computer, because PipeWire offers it as a Bluetooth speaker and hands-free headset.
+  With WirePlumber 0.5, turn those two roles off (playing to Bluetooth headphones from
+  the computer keeps working):
+  ```sh
+  install -Dm644 contrib/50-no-bluetooth-speaker.conf -t ~/.config/wireplumber/wireplumber.conf.d/
+  systemctl --user restart wireplumber
+  ```
+  Then turn the iPhone's Bluetooth off and on once. Don't forget the computer on the
+  iPhone: that removes the pairing used for unlocking.
 - **Intel Macs with a T2 chip:** the Bluetooth driver (`hci_bcm4377`) often doesn't
   recover from suspend. LE keeps working but classic connections time out, so the
   iPhone's link (and with it unlocking) stops until the driver is reloaded. Install the

@@ -152,4 +152,57 @@ k3.wake()
 check("after resume (wake) retries every 2 s", k3.next_wait() == 2 and k3.kick.is_set())
 k3.fast_until = p.mono() - 1
 check("...and back to 15 s after the window", k3.next_wait() == 15)
+# blocker names the watch's lock state
+secure[0] = True; d.watch.unlocked = lambda m: (False, 1); run_for(4, -33, -40)
+check("locked watch -> blocker says so", d.blocker == "watch locked")
+d.watch.unlocked = lambda m: (None, 400); run_for(4, -33, -40)
+check("stale lock flag -> blocker says unknown", d.blocker == "watch lock state unknown")
+
+# --- watch_identity: the encrypted watch link vouches when the iPhone is absent
+import struct
+def entry(mac, typ=0x80, state=1, mode=0x7):
+    return struct.pack("<H6sBBHI", 1, bytes(int(x, 16) for x in reversed(mac.split(":"))), typ, 1, state, mode)
+def enc(*es):
+    def io(fd, req, buf, mut): buf[2:4] = struct.pack("<H", len(es)); buf[4:4+16*len(es)] = b"".join(es)
+    saved, p.fcntl.ioctl = p.fcntl.ioctl, io
+    sock, p.socket.socket = p.socket.socket, lambda *a: type("S", (), {"fileno": lambda s: 0,
+        "__enter__": lambda s: s, "__exit__": lambda s, *a: None})()
+    try: return p.le_link_encrypted(W)
+    finally: p.fcntl.ioctl, p.socket.socket = saved, sock
+check("encrypted LE link to the watch accepted", enc(entry(PH, 1), entry(W)) is True)
+check("unencrypted link (spoofed address) refused", enc(entry(W, mode=0x1)) is False)
+check("other device / classic / not connected / incoming refused",
+      not any((enc(entry(PH)), enc(entry(W, typ=1)), enc(entry(W, state=5)), enc(entry(W, mode=0x4)), enc())))
+check("watch_identity is off by default", cfg["watch_identity"] is False)
+
+link = [True]; p.le_link_encrypted = lambda mac: link[0]
+d = p.Daemon(dict(cfg, watch_identity=True), now=lambda: clock[0])
+secure[0] = False; sess["3"] = False; n = len(unl)
+def go(seconds, w, adv=None):
+    """w: RSSI on the watch's encrypted link (None = no reading)."""
+    for _ in range(int(seconds / 2)):
+        if w is not None and link[0]:
+            d.watch_link.clear()
+            for _ in range(2): d.watch_link.add(w, p.mono())
+        vals[W], lastv[W], silent[W] = adv, adv, 0
+        d.step(); clock[0] += 2
+unl_state[W] = True
+go(6, -40); check("watch alone at desk -> near, no unlock after start", d.present and len(unl) == n)
+sess["3"] = True; go(40, -65)
+check("watch link weak for 40s -> away", not d.present)
+go(4, -40); check("watch alone comes back -> unlocks", len(unl) == n + 1)
+sess["3"] = True; go(40, -65); unl_state[W] = False; go(10, -40)
+check("locked watch alone -> stays locked", len(unl) == n + 1 and d.blocker == "watch locked")
+unl_state[W] = True; go(40, -65); go(20, -65, adv=-30)
+check("strong (replayed) advertisements, weak encrypted link -> stays locked", len(unl) == n + 1)
+link[0] = False; go(40, -30, adv=-30)
+check("no encrypted link at all -> stays locked", len(unl) == n + 1 and "no encrypted link" in d.blocker)
+link[0] = True; go(4, -40); check("link back and strong -> unlocks", len(unl) == n + 2)
+# walking off with a flapping link: reconnects without readings must not reset the countdown
+sess["3"] = True
+for _ in range(6): link[0] = False; go(4, None); link[0] = True; go(2, None)
+check("flapping link while leaving still counts as away", not d.present)
+d = p.Daemon(cfg, now=lambda: clock[0]); link[0] = True
+go(6, None, adv=-40)
+check("watch_identity off -> watch alone never counts", not d.present and d.watch_link is None)
 sys.exit(0 if all(ok) else 1)

@@ -18,6 +18,7 @@ Subcommands: run (default), calibrate.
 
 import configparser
 import ctypes
+import fcntl
 import os
 import threading
 import pwd
@@ -91,6 +92,7 @@ def load_config(path=CONFIG_PATH):
         "sleep_counts_as_away": c.getboolean("sleep_counts_as_away", True),
         "watch_require_unlocked": c.getboolean("watch_require_unlocked", True),
         "watch_flag_max_age": c.getfloat("watch_flag_max_age", 300),
+        "watch_identity": c.getboolean("watch_identity", False),
         "trace": c.getboolean("trace", False),
         "rssi_threshold": c.getint("rssi_threshold", 0),
         "window": c.getint("window", 3),
@@ -106,6 +108,8 @@ def load_config(path=CONFIG_PATH):
     cfg["watch_away_threshold"] = c.getint("watch_away_threshold", cfg["ble_away_threshold"])
     if cfg["watch_device"] and not MAC_RE.match(cfg["watch_device"]):
         sys.exit(f"invalid watch_device MAC in {path}: {cfg['watch_device']!r}")
+    if cfg["watch_identity"] and not cfg["watch_device"]:
+        sys.exit("watch_identity needs watch_device")
     if cfg["watch_device"] and cfg["distance"] != "ble":
         sys.exit("watch_device needs distance = ble")
     if not MAC_RE.match(cfg["device"]):
@@ -279,6 +283,7 @@ class BleRssi:
     MGMT_EV_DEVICE_FOUND = 0x0012
     MGMT_EV_CMD_COMPLETE = 0x0001
     MGMT_OP_GET_CONN_INFO = 0x0031
+    link_readings = None  # LinkReadings that also gets the link RSSI replies
 
     def __init__(self, mac, keep_seconds=60):
         self.mac = mac.upper()
@@ -333,6 +338,12 @@ class BleRssi:
         except OSError:
             return False
 
+    def clear(self):
+        """Forget all readings; silence is counted from now."""
+        with self.lock:
+            self.readings.clear()
+        self.started = mono()
+
     def add(self, rssi, now):
         with self.lock:
             self.readings.append((now, rssi))
@@ -353,6 +364,8 @@ class BleRssi:
                         and rssi not in (127, -127)):
                     self.add(rssi, now)
                     self.link_last = now
+                    if self.link_readings is not None:
+                        self.link_readings.add(rssi, now)
             return
         if opcode != self.MGMT_EV_DEVICE_FOUND or len(pkt) < 6 + 14:
             return
@@ -412,6 +425,44 @@ class BleRssi:
         now = mono() if now is None else now
         with self.lock:
             return sum(1 for t, _ in self.readings if now - t <= window_seconds)
+
+
+class LinkReadings(BleRssi):
+    """RSSI readings from the watch's LE connection only (no advertisements,
+    no reader thread): the distance source when the watch proves identity."""
+
+    def __init__(self, keep_seconds=60):
+        self.readings, self.keep = deque(), keep_seconds
+        self.lock, self.started = threading.Lock(), mono()
+
+
+HCIGETCONNLIST = 0x800448D4
+LINK_CENTRAL, LINK_ENCRYPT, LE_LINK, LINK_CONNECTED = 0x1, 0x4, 0x80, 1
+
+
+def parse_conn_list(buf):
+    """struct hci_conn_list_req -> [(mac, type, state, link_mode)]."""
+    out = []
+    for i in range(struct.unpack_from("<H", buf, 2)[0]):
+        _h, addr, typ, _out, state, mode = struct.unpack_from("<H6sBBHI", buf, 4 + 16 * i)
+        out.append((":".join(f"{b:02X}" for b in reversed(addr)), typ, state, mode))
+    return out
+
+
+def le_link_encrypted(mac, index=0, max_conns=16):
+    """True if the kernel has an encrypted LE connection to this bonded device,
+    opened by us. Encryption starts from the key stored when pairing, so a
+    device that only copies the watch's address or advertisements can't get
+    here (BlueZ also refuses silent re-pairing: JustWorksRepairing=never)."""
+    buf = bytearray(struct.pack("<HH", index, max_conns) + bytes(16 * max_conns))
+    try:
+        with socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI) as s:
+            fcntl.ioctl(s.fileno(), HCIGETCONNLIST, buf, True)
+    except OSError:
+        return False
+    need = LINK_CENTRAL | LINK_ENCRYPT
+    return any(m == mac and t == LE_LINK and st == LINK_CONNECTED and mode & need == need
+               for m, t, st, mode in parse_conn_list(buf))
 
 
 class LinkKeeper:
@@ -651,6 +702,11 @@ class Daemon:
         self.link = BackgroundLink(link) if self.background_link else link
         self.link_keeper = None
         self.slept_ref = None  # slept_total() at the previous step
+        self.watch_link = None  # LinkReadings when watch_identity is on
+        self.watch_ok = False  # encrypted link to the watch is up
+        self.prev_far = False
+        self.blocker, self.blocker_logged = "", None
+        self.resumed_at = None  # mono() time of the last resume
         self.disc_ok = True
         self.rssi = deque(maxlen=cfg["window"])
         self.near_run = 0
@@ -673,6 +729,8 @@ class Daemon:
             self.disc = DiscoveryKeeper()
             if cfg["watch_device"]:
                 self.watch = BleRssi(cfg["watch_device"])
+                if cfg["watch_identity"]:
+                    self.watch_link = self.watch.link_readings = LinkReadings()
                 if cfg["watch_link_rssi"] and cfg["watch_reconnect"]:
                     self.link_keeper = LinkKeeper(cfg["watch_device"])
 
@@ -686,10 +744,23 @@ class Daemon:
         in readings only counts as far once it lasts ble_silent_seconds."""
         self.far_why, self.silent_gone = "", False
         self.readings_note = []
-        if not self.link.ensure():
+        self.blocker = ""  # why this sample isn't "near" (for the log)
+        phone_ok = self.link.ensure()
+        if self.watch_link is not None:
+            self.watch_ok = le_link_encrypted(self.cfg["watch_device"])
+            if not self.watch_ok:
+                self.watch_link.clear()  # never reuse readings from another link
+            if isinstance(self.link, BackgroundLink):
+                # Paging an absent phone hogs the radio; go easy while the watch vouches.
+                self.link.retry = 15 if self.watch_ok else 2
+            if self.watch_ok and not phone_ok:
+                return self.sample_watch_only()
+        if not phone_ok:
             self.readings_note.append(f"secure link to iPhone: down ({self.link.last_error})")
             self.rssi.append(None)
             self.far_why = "secure link lost"
+            self.blocker = ("no encrypted link to the iPhone or the watch" if self.watch_link is not None
+                            else "iPhone secure link down")
             return False, None, True
         if self.ble:
             # Identity always comes from the iPhone's secure link above (BLE
@@ -746,6 +817,10 @@ class Daemon:
             else:
                 near, rssi, far, silent, why = phone
             self.silent_gone = silent
+            if not near:
+                self.blocker = f"{self.dist_src or 'iPhone'} signal weak or too few readings"
+                if self.watch and self.dist_src == "watch" and not usable:
+                    self.blocker = "watch locked" if unlocked is False else "watch lock state unknown"
             if far:
                 self.far_why = why
             return near, rssi, far
@@ -756,6 +831,34 @@ class Daemon:
             return False, rssi, True
         near = statistics.median(vals) >= self.cfg["rssi_threshold"]
         return near, rssi, not near
+
+    def sample_watch_only(self):
+        """The iPhone isn't reachable, but the watch's encrypted link is up and
+        proves it's the bonded watch. Distance then comes only from that link's
+        RSSI: advertisements can be replayed. The lock flag does come from
+        advertisements, so it must be fresh."""
+        if hasattr(self.watch, "request_conn_info"):
+            self.watch.request_conn_info()
+        near, rssi, far, silent, why = self.ble_eval(
+            self.watch_link, "watch link", self.cfg["watch_rssi_threshold"],
+            self.cfg["watch_away_threshold"])
+        if self.watch_link.last() is None:
+            far = self.prev_far  # just reconnected: unknown, don't reset the away countdown
+            why = "watch link: no readings yet"
+        unlocked, age = self.watch.unlocked(min(60, self.cfg["watch_flag_max_age"]))
+        self.readings_note += [
+            "watch lock: " + {True: "unlocked", False: "LOCKED", None: "unknown"}[unlocked]
+            + (f" (flag {age:.0f}s old)" if age is not None else ""),
+            "identity and distance from: watch (iPhone not reachable)"]
+        if self.cfg["watch_require_unlocked"] and unlocked is not True:
+            near = False
+            self.blocker = "watch locked" if unlocked is False else "watch lock state unknown"
+        elif not near:
+            self.blocker = "watch link signal weak or too few readings"
+        self.dist_src, self.silent_gone = "watch", silent
+        if far:
+            self.far_why = why
+        return near, rssi, far
 
     def ble_eval(self, ble, label, near_thr, away_thr):
         """Returns (near, rssi label, far, silent_gone, why) for one BLE device.
@@ -863,6 +966,8 @@ class Daemon:
                 t = self.our_unlocks.pop(sid, None)
                 if t is None or now - t > 30:
                     self.stamp_password(f"session {sid} unlocked", now)
+                    if not self.present and self.readings_note:  # previous sample
+                        log(f"password was needed: {self.blocker}; " + "; ".join(self.readings_note))
         self.sessions = cur
 
     def stamp_password(self, why, now):
@@ -893,23 +998,38 @@ class Daemon:
         self.pending_notes = keep
 
     # --- main step
+    def log_blocker(self):
+        """For a minute after a resume, log what keeps you from counting as
+        near, each time it changes. Explains slow or missed unlocks."""
+        if self.resumed_at is None or mono() - self.resumed_at > 60:
+            return
+        state = "" if self.present else self.blocker
+        if state and state != self.blocker_logged:
+            log(f"after resume, waiting: {state}")
+        self.blocker_logged = state
+
     def check_resume(self):
         """Notice a suspend/resume between two steps. Bluetooth scanning and
-        links don't survive a suspend, so restart them right away. A long sleep
-        counts as being away: you likely left, and the daemon couldn't watch."""
+        links don't survive a suspend, so restart them right away. Any sleep
+        counts as being away, however short: closing and opening the lid is a
+        return, and unlocking still needs fresh "near" readings after it."""
         slept = slept_total()
         gap = 0 if self.slept_ref is None else slept - self.slept_ref
         self.slept_ref = slept
-        if gap < 5:
+        if gap < 0.5:
             return
         log(f"resumed after {gap:.0f}s asleep")
+        for source in (self.ble, self.watch, self.watch_link):
+            if hasattr(source, "clear"):
+                source.clear()  # only readings from after the resume count
+        self.resumed_at, self.blocker_logged = mono(), None
         self.steps = 0  # re-check LE discovery in this step
         for keeper in (self.link, self.link_keeper):
             if hasattr(keeper, "wake"):
                 keeper.wake()
-        if self.cfg["sleep_counts_as_away"] and gap >= self.cfg["ble_away_seconds"]:
+        if self.cfg["sleep_counts_as_away"]:
             if self.present or not self.seen_away:
-                log("long sleep: counting as away")
+                log("sleep: counting as away")
             self.present, self.seen_away = False, True
             self.near_run, self.far_since = 0, None
 
@@ -934,7 +1054,9 @@ class Daemon:
             write_atomic(STATE_FILE, f"denied {int(now)} disabled\n")
             return
         near, rssi, far = self.sample()
+        self.prev_far = far
         edge = self.update_presence(near, far, now)
+        self.log_blocker()
         if self.watch and not self.present and self.cfg["trace"]:
             self.trace_away()
         if self.ble:
@@ -945,7 +1067,7 @@ class Daemon:
         ok, reason = password_policy(self.cfg, now)
         allowed = self.present and ok
         if not self.present:
-            reason = "away" if self.link.sock else f"no-secure-link"
+            reason = "away" if self.link.sock or self.watch_ok else "no-secure-link"
         write_atomic(STATE_FILE, f"{'allowed' if allowed else 'denied'} {int(now)} {reason}\n")
         if edge and allowed and self.cfg["unlock_session"]:
             self.do_unlock(now, rssi)
@@ -1090,6 +1212,8 @@ def main():
             else f"classic rssi>={cfg['rssi_threshold']}")
     if cfg["watch_device"]:
         dist += f", watch {cfg['watch_device']} rssi>={cfg['watch_rssi_threshold']}dBm"
+    if cfg["watch_identity"]:
+        dist += ", watch alone may unlock"
     log(f"watching {cfg['device']} for {cfg['user']} (security={cfg['security']}, "
         f"{dist}, password every {cfg['max_password_age_hours']}h)")
     Daemon(cfg).loop()
