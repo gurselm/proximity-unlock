@@ -118,6 +118,16 @@ done; done; done; done
 old_install "$OWN"; echo 'account required pam_access.so' >> "$T/etc"; run update; run add; [ $? -ne 0 ] && ! grep -q pam-check.sh "$T/etc"
 check "second factor only in the saved file: adding again is refused too" $?
 rm "$T/etc.pre-proximity"; run add; grep -q pam-check.sh "$T/etc"; check "...until you delete that file" $?
+for cmd in update remove; do   # never edited: only the vendor's file changed, or yours is quite different
+    old_install "$OWN"; sed -i '/kwallet/d' "$T/etc.pre-proximity"; cp "$T/etc.pre-proximity" "$T/mine"; sed -i 's/kwallet5/kwallet6/' "$T/vendor"
+    run $cmd; cmp -s "$T/etc" "$T/mine"; check "old install, an optional vendor rule changed since: $cmd brings your second factor back" $?
+    old_install ''; printf 'auth required pam_unix.so\n%s\n' "$OWN" > "$T/etc.pre-proximity"; cp "$T/etc.pre-proximity" "$T/mine"
+    run $cmd; cmp -s "$T/etc" "$T/mine"; check "old install, your file written by hand: $cmd brings it back" $?
+done
+old_install 'account required pam_time.so'; echo 'account required pam_access.so' >> "$T/etc"; run update
+grep -q pam_access.so "$T/etc" && grep -q pam-check.sh "$T/etc" && grep -q "NOT active" "$T/out"; check "account rules in both files: no refusal, as the check doesn't skip those" $?
+old_install "$OWN"; echo 'account required pam_access.so' >> "$T/etc"; run remove; grep -q "To use it: mv" "$T/out" && [ -f "$T/etc.pre-proximity" ]
+check "remove says how to get an earlier second factor back" $?
 old_install ''; rm "$T/vendor"; run update; ! grep -q "delete it" "$T/out" && [ -f "$T/etc" ]; check "vendor file gone: no advice to delete the only file" $?
 old_install 'session optional pam_first.so'; printf '#%%PAM-1.0\n# cut' > "$T/etc.pre-proximity"; run remove; grep -q system-login "$T/etc" && ! grep -q pam-check.sh "$T/etc"
 check "saved file cut off: never put in place" $?

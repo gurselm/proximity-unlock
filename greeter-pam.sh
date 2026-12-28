@@ -77,12 +77,13 @@ has_own_lines() {
     f=$1; shift
     cat "$@" | grep -qvxFf /dev/stdin "$f"
 }
-login_rules() { sed -e 's/#.*//' "$1" | awk 'tolower($1) ~ /^-?(auth|account|@include)$/ { $1 = $1; print }'; }
-# The same for rules on who may log in and how.
-has_own_login() {
+# Rules that can keep someone out.
+login_rules() { sed -e 's/#.*//' "$1" | awk 'tolower($1) ~ /^(auth|account|@include)$/ && tolower($2) != "optional" { $1 = $1; print }'; }
+# Prints those of $1 that are in none of the other files.
+own_login() {
     f=$1; shift
     for o in "$@"; do login_rules "$o"; done > "$tmp"
-    login_rules "$f" | grep -qvxFf "$tmp"
+    login_rules "$f" | grep -vxFf "$tmp" || true
 }
 # Installers before X.proximity-base always put the check on the vendor's file
 # of that day, whatever yours was. Sets $src for such an install, and $lost if
@@ -96,9 +97,9 @@ old_install() {
         echo "Login screen: $SAVED has no auth rules (cut off?), so it's not used."
     elif [ -f "$SAVED" ]; then
         src=$SAVED
-        if has_own_login "$live" "$SAVED" $also; then
+        if [ -n "$(own_login "$live" "$SAVED" $also)" ]; then
             src=$live
-            if has_own_login "$SAVED" "$live" $also; then refuse=yes; fi
+            if own_login "$SAVED" "$live" $also | grep -qiE '^(auth|@include)'; then refuse=yes; fi
         elif [ "$1" != remove ] && [ -n "$also" ] && same_auth "$SAVED" "$VENDOR" && has_own_lines "$live" "$VENDOR" "$SAVED"; then
             src=$live
         fi
@@ -146,6 +147,7 @@ fi
 if [ "$1" = remove ]; then
     if [ "$src" = "$live" ]; then echo "Login screen: $ETC was edited, so it stays, without the check"
     elif [ "$src" = "$VENDOR" ] && [ ! -f "$VENDOR" ]; then echo "Login screen: $VENDOR is gone, so $ETC stays, without the check"; fi
+    if [ -n "$refuse" ]; then echo "Login screen: $SAVED is your file from before, with auth rules that aren't active. To use it: mv $SAVED $ETC"; fi
     put_back
     echo "Greeter PAM override removed"
     exit 0

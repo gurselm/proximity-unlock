@@ -233,9 +233,10 @@ password:
   taken out. The same goes for a second factor (`pam_u2f`, `pam_oath` and the like) in
   the shared `system-login` or `system-auth`. **Any other extra rule in those two is
   skipped** by a password-less login. Uninstalling puts your file back, with any later
-  edits. (Installs from before December 2026: if you had your own file, that one comes
-  back, and the edited one stays beside it as `plasmalogin.before-proximity-1`. If you
-  added login rules since, it's the other way round.)
+  edits. An older install (one without a `plasmalogin.proximity-base` file there) had put
+  the check on the vendor file and yours aside: yours comes back, unless you added login
+  rules to the active one since. The file that isn't used stays beside it, as
+  `plasmalogin.before-proximity-1` or `plasmalogin.pre-proximity`, and you're told.
   Re-run `install.sh` after plasma-login-manager updates.
 - **Without full-disk encryption**, someone with physical access can edit these files.
 
