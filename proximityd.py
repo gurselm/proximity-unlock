@@ -209,6 +209,9 @@ class SecureLink:
         return True
 
 
+LINK_GRACE = 60  # seconds a first connect may take before "no link" means "away"
+
+
 class BackgroundLink:
     """Keeps the iPhone's secure link up from a background thread. A connect
     attempt can block for up to 8 s while the phone is out of range; done in
@@ -735,8 +738,10 @@ class Daemon:
         self.disc_ok = True
         self.rssi = deque(maxlen=cfg["window"])
         self.near_run = 0
-        self.far_run = cfg["far_samples"]
+        self.far_run = 0
         self.far_since = None
+        self.link_seen = False  # the secure link was up since the start, resume or kill switch
+        self.link_wait = None  # ...and since when we've been waiting for it
         self.far_why = ""
         self.readings_note = []
         self.silent_gone = False  # silence already lasted ble_silent_seconds: gone now
@@ -772,6 +777,7 @@ class Daemon:
         self.readings_note = []
         self.blocker = ""  # why this sample isn't "near" (for the log)
         phone_ok = self.link.ensure()
+        self.link_seen = self.link_seen or phone_ok
         if self.watch_link is not None:
             self.watch_ok = le_link_encrypted(self.cfg["watch_device"])
             if not self.watch_ok:
@@ -779,8 +785,18 @@ class Daemon:
             if isinstance(self.link, BackgroundLink):
                 # Paging an absent phone hogs the radio; go easy while the watch vouches.
                 self.link.retry = 15 if self.watch_ok else 2
+            self.link_seen = self.link_seen or self.watch_ok
             if self.watch_ok and not phone_ok:
                 return self.sample_watch_only()
+        if not phone_ok and not self.link_seen:
+            if self.link_wait is None:
+                self.link_wait = self.now()
+            if self.now() - self.link_wait < LINK_GRACE:
+                # Still connecting: not near, but no sign of being away either.
+                self.readings_note.append(f"secure link to iPhone: connecting ({self.link.last_error})")
+                self.rssi.clear()
+                self.blocker = "iPhone secure link down"
+                return False, None, False
         if not phone_ok:
             self.readings_note.append(f"secure link to iPhone: down ({self.link.last_error})")
             self.rssi.append(None)
@@ -931,6 +947,13 @@ class Daemon:
             self.trace_t = new[-1][0]
             log("away trace: watch " + " ".join(str(r) for _, r in new))
 
+    def forget_link(self):
+        """After a start, resume or kill switch: count nothing from before, and
+        give the iPhone's link time to come up before its absence means away."""
+        self.near_run, self.far_run, self.far_since = 0, 0, None
+        self.link_seen, self.link_wait = False, None
+        self.rssi.clear()
+
     def update_presence(self, near, far, now):
         """Hysteresis. Near needs near_samples in a row. Away needs "far"
         continuously for ble_away_seconds (BLE) or far_samples in a row
@@ -1057,6 +1080,7 @@ class Daemon:
                 source.clear()  # only readings from after the resume count
         self.resumed_at, self.blocker_logged = mono(), None
         self.steps = 0  # re-check LE discovery in this step
+        self.forget_link()
         for keeper in (self.link, self.link_keeper):
             if hasattr(keeper, "wake"):
                 keeper.wake()
@@ -1085,7 +1109,7 @@ class Daemon:
             # Also forget "seen away": turning the switch off at the desk mustn't
             # unlock, even if you were away when it was turned on.
             self.present, self.seen_away = False, False
-            self.near_run, self.far_since = 0, None
+            self.forget_link()
             write_atomic(STATE_FILE, f"denied {int(now)} disabled\n")
             return
         near, rssi, far = self.sample()
