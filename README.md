@@ -151,7 +151,7 @@ needs the password. Kill switches turn it off instantly.
    heart-rate strap. On the watch, open Settings > Bluetooth and tap your computer
    under Health Devices (if the computer used to run macOS, the watch may show the old
    Mac name; forget that entry first). The watch shows no code, so the helper
-   asks whether the device that paired is yours (and removes it if you say no), then
+   asks whether the device that paired is yours (and un-pairs it if you say no), then
    prints the watch's address.
    ```sh
    python3 le-pair-helper.py --watch

@@ -34,7 +34,9 @@ class Iface:
 bus = NS(get_object=lambda name, path: path, add_signal_receiver=lambda *a, **k: NS(remove=lambda: None))
 fake_obj = lambda *a, **k: NS(remove_from_connection=lambda: None, svc_obj=NS(remove_from_connection=lambda: None), chrcs=[])
 h.dbus.SystemBus, h.dbus.Interface = (lambda: bus), Iface
-h.Application = h.Advertisement = h.JustWorksAgent = fake_obj
+h.Application = h.Advertisement = fake_obj
+agent_allows = []
+h.JustWorksAgent = lambda bus, allowed: agent_allows.append(allowed) or fake_obj()
 tick, script = [None], []
 class Loop:
     def run(self):
@@ -74,6 +76,14 @@ def visit():
 script[:] = [visit]
 check("refused device that the helper paired is removed again",
       pair(True, answers(Neighbour=False)) is None and removed == ["/n"])
+check("...and can't pair again on its own", "/n" not in agent_allows[-1])
+replies = [False, True]
+script[:] = [visit, visit]
+check("a watch refused by mistake is offered again when it returns",
+      pair(True, lambda a, n: replies.pop(0)) == "AA:AA:AA:AA:AA:03")
+def ctrl_c(a, n): raise KeyboardInterrupt
+objects.clear(); script[:] = [visit]
+check("Ctrl-C at the question also removes it", pair(True, ctrl_c) is None and removed == ["/n"] and not objects)
 
 objects.clear(); path = h.ADAPTER + "/dev_" + PHONE.replace(":", "_"); objects[path] = phone
 script[:] = [lambda: phone.__setitem__("org.bluez.Bearer.LE1", {})]

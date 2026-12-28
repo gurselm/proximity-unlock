@@ -299,6 +299,18 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
                                      asked.discard(path)),
             timeout=60)
 
+    def refuse(addr, path, name):
+        if path in asked:  # paired only because we asked it to: undo that
+            asked.discard(path)  # the agent doesn't accept it any more
+            try:
+                dbus.Interface(adapter, "org.bluez.Adapter1").RemoveDevice(path)
+                print(f"Removed {name or addr} again.")
+                return
+            except dbus.exceptions.DBusException as e:
+                print(f"Could not remove {addr}: {e.get_dbus_message()}.")
+        before[addr] = (path, name)  # still paired: don't ask about it again
+        print(f"{name or addr} is not used, but stays paired. To remove it: bluetoothctl remove {addr}")
+
     match = bus.add_signal_receiver(on_props, dbus_interface=DBUS_PROP,
                                     signal_name="PropertiesChanged", path_keyword="path")
 
@@ -329,18 +341,17 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
             if not state["new"] or state["failed"]:
                 break
             a, (path, name) = state["new"]
-            if confirm(a, name):
+            yes = False
+            try:
+                yes = confirm(a, name)
+            finally:
+                if not yes:  # refused, or Ctrl-C at the question
+                    refuse(a, path, name)
+            if yes:
                 print(f"Done: {name or 'device'} bonded over LE as {a}.")
                 state["result"] = a
                 break
-            before[a] = (path, name)  # don't ask about it again
-            if path in asked:  # paired only because we asked it to: undo that
-                try:
-                    dbus.Interface(adapter, "org.bluez.Adapter1").RemoveDevice(path)
-                    print(f"Removed {name or a} again. Still waiting for your watch...")
-                except dbus.exceptions.DBusException as e:
-                    print(f"Could not remove {a}: {e.get_dbus_message()}. "
-                          f"Remove it with: bluetoothctl remove {a}")
+            print("Still waiting for your watch...")
     except KeyboardInterrupt:
         pass
     for f in (lambda: props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(was_pairable)),
