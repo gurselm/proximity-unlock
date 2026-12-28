@@ -1065,9 +1065,15 @@ class Daemon:
                          + (f", leaving for {now - self.far_since:.0f}s ({self.far_why})"
                             if self.present and self.far_since is not None else "") + "\n")
         ok, reason = password_policy(self.cfg, now)
-        allowed = self.present and ok
-        if not self.present:
-            reason = "away" if self.link.sock or self.watch_ok else "no-secure-link"
+        # `present` is kept through short gaps so the desktop doesn't flap. The
+        # login screen reads this state, so it also needs proof from this sample.
+        allowed = self.present and near and ok
+        if not near and not (self.link.sock or self.watch_ok):
+            reason = "no-secure-link"
+        elif not self.present:
+            reason = "away"
+        elif not near and ok:
+            reason = "not-near-right-now"
         write_atomic(STATE_FILE, f"{'allowed' if allowed else 'denied'} {int(now)} {reason}\n")
         if edge and allowed and self.cfg["unlock_session"]:
             self.do_unlock(now, rssi)
@@ -1077,11 +1083,12 @@ class Daemon:
 
     def next_interval(self):
         """Check every `interval` seconds while a session is locked (to unlock
-        quickly when you return), but only every `idle_interval` while you're
+        quickly when you return) or at the login screen (so a lost device closes
+        it quickly), but only every `idle_interval` while you're
         here and unlocked: noticing that you left takes ble_away_seconds anyway.
         Saves CPU wake-ups and battery most of the day."""
         locked = any((self.sessions or {}).values())
-        if locked or not self.present:
+        if locked or not self.present or not self.sessions:
             return self.cfg["interval"]
         return max(self.cfg["interval"], self.cfg["idle_interval"])
 

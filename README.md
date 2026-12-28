@@ -104,6 +104,9 @@ needs the password. Kill switches turn it off instantly.
 - **Lock screen:** `loginctl unlock-session` on a return.
 - **Greeter:** pressing Enter with an empty password logs in while the state is
   `allowed` (via a `pam_exec` check that falls through to the password prompt).
+  That state needs proof from the latest check: if the link drops, the signal is below
+  the near threshold, or the watch locks, it's `denied` at the next check (`interval`),
+  even while the desktop still counts you as present.
 - **Every unlock or login** goes to the journal and shows a desktop notification.
 
 `sudo`, polkit, SSH and KWallet still need your password.
