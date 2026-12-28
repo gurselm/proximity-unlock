@@ -63,15 +63,19 @@ has_own_lines() {
 # the active file isn't used and may have edits of yours.
 old_install() {
     if [ -f "$SAVED" ] && [ ! -f "$VENDOR" ]; then
-        src=$SAVED   # unless the active file has all its login rules, and maybe more
+        src=$SAVED   # unless the active file has all its login rules and more
         auth_rules "$live" > "$tmp"
-        if ! auth_rules "$SAVED" | grep -qvxFf "$tmp"; then src=$live; fi
+        if ! same_auth "$live" "$SAVED" && ! auth_rules "$SAVED" | grep -qvxFf "$tmp"; then src=$live; fi
     elif [ -f "$SAVED" ]; then
         src=$SAVED
-        # Edits to the active file since count, unless the saved one has its own login rules.
-        if same_auth "$SAVED" "$VENDOR" && { ! same_auth "$live" "$VENDOR" || has_own_lines "$live" "$VENDOR" "$SAVED"; }; then
+        # Edits to the active file since count, unless the saved one has its own
+        # login rules. "remove" gives you the saved one back, as you'd expect,
+        # unless you added login rules since.
+        if same_auth "$SAVED" "$VENDOR" && { ! same_auth "$live" "$VENDOR" ||
+                { [ "$1" != remove ] && has_own_lines "$live" "$VENDOR" "$SAVED"; }; }; then
             src=$live
             echo "Login screen: $ETC has lines of its own, so it's used, not your earlier $SAVED."
+            echo "Login screen: rules that are only in that earlier file are NOT active."
         fi
     elif [ -f "$VENDOR" ] && same_auth "$live" "$VENDOR" && ! has_own_lines "$live" "$VENDOR"; then
         src=$VENDOR
@@ -99,7 +103,7 @@ esac
 src=$VENDOR; lost=
 if [ -f "$ETC" ]; then
     strip "$ETC" > "$live"
-    if active && [ ! -f "$BASE" ]; then old_install
+    if active && [ ! -f "$BASE" ]; then old_install "$1"
     elif active && cmp -s "$live" "$BASE"; then   # not edited since
         if [ -f "$SAVED" ]; then src=$SAVED
         elif grep -q '^# proximity-unlock:.*your own file' "$ETC"; then src=$live; fi
@@ -121,7 +125,15 @@ unchanged() {
     if active; then echo "Login screen: the password-less login there is still ON, as it was. To take it out: install.sh --no-greeter"; fi
     exit 1
 }
-[ -f "$VENDOR" ] || unchanged "$VENDOR not found"
+if [ ! -f "$VENDOR" ]; then
+    # Nothing to compare your login rules with, so the check can't stay either.
+    if active; then
+        put_back
+        echo "Login screen: $VENDOR not found, so the password-less login there has been taken out."
+        exit 1
+    fi
+    unchanged "$VENDOR not found"
+fi
 # The check lets you in without running the rules after it. With rules of your
 # own (a second factor, a lockout) that would skip them, so not on those.
 if [ "$src" != "$VENDOR" ] && ! same_auth "$src" "$VENDOR"; then

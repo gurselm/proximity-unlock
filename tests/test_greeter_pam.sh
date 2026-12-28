@@ -93,7 +93,20 @@ cp "$T/vendor.orig" "$T/vendor"
 
 reset; run add; mv "$T/vendor" "$T/v"; run remove; [ -f "$T/etc" ] && ! grep -q pam-check.sh "$T/etc" && grep -q system-login "$T/etc"
 check "vendor file gone: remove never leaves you without a PAM file" $?
-mv "$T/v" "$T/vendor"
+for cmd in add update; do
+    old_install "$OWN"; rm "$T/vendor"; run $cmd; [ $? -ne 0 ] && cmp -s "$T/etc" "$T/mine"
+    check "vendor file gone, second factor in the saved file: $cmd takes the check out" $?
+    old_install ''; echo "$OWN" >> "$T/etc"; rm "$T/vendor"; run $cmd; [ $? -ne 0 ] && grep -q pam_u2f.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"
+    check "vendor file gone, second factor in the active file: $cmd takes the check out" $?
+    reset; cp "$T/vendor.orig" "$T/vendor"; run add; echo "$OWN" >> "$T/etc"; rm "$T/vendor"; run $cmd; [ $? -ne 0 ] && grep -q pam_u2f.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"
+    check "same on a new install: $cmd" $?
+done
+for gone in no yes; do   # your file was written by hand, the vendor's changed a line since
+    old_install 'account required pam_access.so'; sed -i '/^session/d' "$T/etc.pre-proximity"; cp "$T/etc.pre-proximity" "$T/mine"
+    if [ $gone = yes ]; then rm "$T/vendor"; else sed -i 's/^session .*/session include system-new/' "$T/vendor"; fi
+    run remove; cmp -s "$T/etc" "$T/mine"; check "old install: remove brings your own file back (vendor file gone: $gone)" $?
+done
+cp "$T/vendor.orig" "$T/vendor"
 reset; { cat "$T/vendor"; echo 'session required pam_old.so'; } > "$T/etc"; run add; rm "$T/etc"; run add; run update; ! grep -q pam_old.so "$T/etc" && grep -q pam_old.so "$T"/etc.before-proximity-*
 check "a file you deleted doesn't come back with an update" $?
 reset; run add; sed -i 's/include     system-login/substack system-login/' "$T/vendor"; run update; [ $? -ne 0 ] && grep -q "still ON" "$T/out"
