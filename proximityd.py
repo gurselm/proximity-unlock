@@ -1061,8 +1061,10 @@ class Daemon:
         self.track_sessions(now)
         if kill_switch_on(self.cfg["user"]):
             self.link.close()
-            # Not "seen away": turning the switch off at the desk mustn't unlock.
-            self.present, self.near_run, self.far_since = False, 0, None
+            # Also forget "seen away": turning the switch off at the desk mustn't
+            # unlock, even if you were away when it was turned on.
+            self.present, self.seen_away = False, False
+            self.near_run, self.far_since = 0, None
             write_atomic(STATE_FILE, f"denied {int(now)} disabled\n")
             return
         near, rssi, far = self.sample()
@@ -1087,7 +1089,7 @@ class Daemon:
         elif not near and ok:
             reason = "not-near-right-now"
         write_atomic(STATE_FILE, f"{'allowed' if allowed else 'denied'} {int(now)} {reason}\n")
-        if edge and allowed and self.cfg["unlock_session"]:
+        if edge and allowed and self.cfg["unlock_session"] and not kill_switch_on(self.cfg["user"]):
             self.do_unlock(now, rssi)
         elif edge and not ok:
             log(f"near but not unlocking: {reason}")

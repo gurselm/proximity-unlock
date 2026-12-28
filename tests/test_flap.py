@@ -77,6 +77,20 @@ sess["3"] = True; n = len(unl)
 p.kill_switch_on = lambda u: True; run_for(40, -33)
 p.kill_switch_on = lambda u: False; run_for(10, -33)
 check("kill switch off at desk -> no unlock", len(unl) == n and sess["3"])
+# switched off while away, back at the desk, switched on again
+run_for(40, -60)
+p.kill_switch_on = lambda u: True; run_for(10, -60); run_for(10, -33)
+p.kill_switch_on = lambda u: False; run_for(10, -33)
+check("kill switch used while away, off at desk -> no unlock", len(unl) == n and sess["3"])
+run_for(40, -60); run_for(6, -33)
+check("...a real return after that unlocks", len(unl) == n + 1)
+# switched on in the middle of a check
+sess["3"] = True; run_for(40, -60); n = len(unl); FakeBle.val = -33
+d.step(); clock[0] += 2
+answers = [False]; p.kill_switch_on = lambda u: answers.pop(0) if answers else True
+d.step(); clock[0] += 2
+check("kill switch turned on during the check -> no unlock", len(unl) == n and sess["3"])
+p.kill_switch_on = lambda u: False
 # coming back: last readings strong (near) while the median is still weak (far)
 d2 = p.Daemon(cfg, now=lambda: clock[0]); t = 5_000_000.0
 for i in range(20): d2.update_presence(False, True, t + 2 * i)      # away for 40 s
