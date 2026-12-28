@@ -1,0 +1,22 @@
+# Runs the tests on every push and pull request.
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install D-Bus and GLib for Python
+        run: sudo apt-get update && sudo apt-get install -y python3-dbus python3-gi shellcheck
+      - name: Tests
+        run: PATH=/usr/bin:$PATH tests/run.sh -v
+      - name: Shell scripts
+        run: shellcheck -S warning -s sh install.sh uninstall.sh greeter-pam.sh pam-check.sh proximity-unlock tests/*.sh
