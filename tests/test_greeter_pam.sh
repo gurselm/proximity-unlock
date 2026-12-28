@@ -124,6 +124,11 @@ for cmd in update remove; do   # never edited: only the vendor's file changed, o
     old_install ''; printf 'auth required pam_unix.so\n%s\n' "$OWN" > "$T/etc.pre-proximity"; cp "$T/etc.pre-proximity" "$T/mine"
     run $cmd; cmp -s "$T/etc" "$T/mine"; check "old install, your file written by hand: $cmd brings it back" $?
 done
+for rule in '-auth required pam_u2f.so' '-account required pam_access.so'; do
+    old_install 'session optional pam_first.so'; echo "$rule" >> "$T/etc"; run remove; grep -qF -e "$rule" "$T/etc"; check "old install, '$rule' added: remove keeps it" $?
+done
+old_install '-auth required pam_u2f.so'; echo 'account required pam_access.so' >> "$T/etc"; run update; run add; [ $? -ne 0 ] && ! grep -q pam-check.sh "$T/etc"
+check "'-auth required' only in the saved file: refused" $?
 old_install 'account required pam_time.so'; echo 'account required pam_access.so' >> "$T/etc"; run update
 grep -q pam_access.so "$T/etc" && grep -q pam-check.sh "$T/etc" && grep -q "NOT active" "$T/out"; check "account rules in both files: no refusal, as the check doesn't skip those" $?
 old_install "$OWN"; echo 'account required pam_access.so' >> "$T/etc"; run remove; grep -q "To use it: mv" "$T/out" && [ -f "$T/etc.pre-proximity" ]

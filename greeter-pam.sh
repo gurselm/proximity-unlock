@@ -77,8 +77,8 @@ has_own_lines() {
     f=$1; shift
     cat "$@" | grep -qvxFf /dev/stdin "$f"
 }
-# Rules that can keep someone out.
-login_rules() { sed -e 's/#.*//' "$1" | awk 'tolower($1) ~ /^(auth|account|@include)$/ && tolower($2) != "optional" { $1 = $1; print }'; }
+# Rules that can keep someone out ("-" only means: no log if the module is missing).
+login_rules() { sed -e 's/#.*//' "$1" | awk 'tolower($1) ~ /^-?(auth|account|@include)$/ && tolower($2) != "optional" { $1 = $1; print }'; }
 # Prints those of $1 that are in none of the other files.
 own_login() {
     f=$1; shift
@@ -99,7 +99,7 @@ old_install() {
         src=$SAVED
         if [ -n "$(own_login "$live" "$SAVED" $also)" ]; then
             src=$live
-            if own_login "$SAVED" "$live" $also | grep -qiE '^(auth|@include)'; then refuse=yes; fi
+            if own_login "$SAVED" "$live" $also | grep -qiE '^-?(auth|@include)'; then refuse=yes; fi
         elif [ "$1" != remove ] && [ -n "$also" ] && same_auth "$SAVED" "$VENDOR" && has_own_lines "$live" "$VENDOR" "$SAVED"; then
             src=$live
         fi
