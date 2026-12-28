@@ -11,12 +11,14 @@ helper stops once the phone has an LE bond, or after the timeout.
 
 With --watch it advertises as a heart-rate strap instead, which an Apple
 Watch can pair with (Watch Settings > Bluetooth > Health Devices). The watch
-never shows its real address over the air, so the helper reports whichever
-new device bonds, and prints the address to put in watch_device.
+never shows its real address over the air, so the helper shows each new device
+that bonds, asks if it's yours, and prints the address to put in watch_device.
 
-Usage: python3 le-pair-helper.py [--watch] [timeout_seconds]
+Usage: python3 le-pair-helper.py [IPHONE_ADDRESS] [--watch] [timeout_seconds]
+The iPhone's address comes from the config, or is the only paired phone.
 """
 
+import re
 import sys
 
 import dbus
@@ -183,15 +185,41 @@ class JustWorksAgent(dbus.service.Object):
         pass
 
 
+def managed_objects(bus):
+    return dbus.Interface(bus.get_object(BLUEZ, "/"), DBUS_OM).GetManagedObjects()
+
+
 def bonded_le_devices(bus):
-    """Addresses of devices that have an LE bond."""
-    om = dbus.Interface(bus.get_object(BLUEZ, "/"), DBUS_OM)
+    """{address: (object path, name)} of devices that have an LE bond."""
     out = {}
-    for path, ifaces in om.GetManagedObjects().items():
+    for path, ifaces in managed_objects(bus).items():
         d = ifaces.get("org.bluez.Device1")
         if d and d.get("Bonded") and "org.bluez.Bearer.LE1" in ifaces:
-            out[str(d["Address"])] = (str(d.get("AddressType", "")), str(d.get("Name", "")))
+            out[str(d["Address"])] = (str(path), str(d.get("Alias") or d.get("Name") or ""))
     return out
+
+
+def phone_address(conf_text, objects):
+    """The iPhone's address from the config text, else the only paired phone
+    among BlueZ's objects, else None."""
+    m = re.search(r"^\s*device\s*=\s*((?:[0-9A-F]{2}:){5}[0-9A-F]{2})\s*$", conf_text, re.M | re.I)
+    if m and m.group(1) != "00:00:00:00:00:00":
+        return m.group(1).upper()
+    phones = {str(d["Address"]) for ifaces in objects.values()
+              for d in [ifaces.get("org.bluez.Device1") or {}]
+              if d.get("Bonded") and d.get("Icon") == "phone"}
+    return phones.pop() if len(phones) == 1 else None
+
+
+def confirm_watch(addr, name):
+    """Pairing with a watch shows no code, so any device in range could have
+    answered. Only the user can tell whose it is."""
+    try:
+        a = input(f"'{name or 'no name'}' ({addr}) paired. Is this your watch, and did you just tap\n"
+                  "this computer on it? [y/N] ")
+    except EOFError:
+        return False
+    return a.strip().lower() in ("y", "yes")
 
 
 def has_le_bond(bus, mac):
@@ -204,16 +232,19 @@ def has_le_bond(bus, mac):
     return "org.bluez.Bearer.LE1" in intro
 
 
-def pair(mac=None, watch=False, timeout=180):
+def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
     """Advertise until the iPhone (mac) gets an LE bond, or (watch=True) until a
-    new device bonds. Returns the bonded address, or None on timeout/error."""
+    new device bonds and confirm(address, name) says it's the user's. Returns
+    the bonded address, or None on timeout/error."""
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
     loop = GLib.MainLoop()
     adapter = bus.get_object(BLUEZ, ADAPTER)
     props = dbus.Interface(adapter, DBUS_PROP)
+    was_pairable = bool(props.Get("org.bluez.Adapter1", "Pairable"))
     props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
 
+    state = {"t": 0, "result": None, "new": None, "failed": False}
     app, adv = Application(bus, watch), Advertisement(bus, watch)
     before = bonded_le_devices(bus)
     gatt = dbus.Interface(adapter, "org.bluez.GattManager1")
@@ -221,6 +252,7 @@ def pair(mac=None, watch=False, timeout=180):
 
     def fail(e):
         print(f"error: {e}")
+        state["failed"] = True
         loop.quit()
 
     gatt.RegisterApplication(APP, {}, reply_handler=lambda: None, error_handler=fail)
@@ -235,7 +267,6 @@ def pair(mac=None, watch=False, timeout=180):
         f"Advertising as a {'heart-rate strap' if watch else 'keyboard'}.\n" + howto),
         error_handler=fail)
 
-    state = {"t": 0, "result": None}
     asked = set()
     agentm = agent = None
     if watch:
@@ -276,9 +307,7 @@ def pair(mac=None, watch=False, timeout=180):
         if watch:
             new = {a: v for a, v in bonded_le_devices(bus).items() if a not in before}
             if new:
-                a, (atype, name) = next(iter(new.items()))
-                print(f"Done: {name or 'device'} bonded over LE as {a} ({atype} address).")
-                state["result"] = a
+                state["new"] = next(iter(new.items()))
                 loop.quit()
                 return False
         elif mac and has_le_bond(bus, mac):
@@ -292,12 +321,30 @@ def pair(mac=None, watch=False, timeout=180):
             return False
         return True
 
-    GLib.timeout_add_seconds(2, tick)
     try:
-        loop.run()
+        while True:
+            state["new"] = None
+            GLib.timeout_add_seconds(2, tick)
+            loop.run()
+            if not state["new"] or state["failed"]:
+                break
+            a, (path, name) = state["new"]
+            if confirm(a, name):
+                print(f"Done: {name or 'device'} bonded over LE as {a}.")
+                state["result"] = a
+                break
+            before[a] = (path, name)  # don't ask about it again
+            if path in asked:  # paired only because we asked it to: undo that
+                try:
+                    dbus.Interface(adapter, "org.bluez.Adapter1").RemoveDevice(path)
+                    print(f"Removed {name or a} again. Still waiting for your watch...")
+                except dbus.exceptions.DBusException as e:
+                    print(f"Could not remove {a}: {e.get_dbus_message()}. "
+                          f"Remove it with: bluetoothctl remove {a}")
     except KeyboardInterrupt:
         pass
-    for f in (lambda: advm.UnregisterAdvertisement(ADV), lambda: gatt.UnregisterApplication(APP),
+    for f in (lambda: props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(was_pairable)),
+              lambda: advm.UnregisterAdvertisement(ADV), lambda: gatt.UnregisterApplication(APP),
               lambda: agentm and agentm.UnregisterAgent(AGENT)):
         try:
             f()
@@ -318,14 +365,19 @@ def main():
     args = sys.argv[1:]
     watch = "--watch" in args
     args = [a for a in args if a != "--watch"]
-    timeout = int(args[0]) if args else 180
-    mac = None
-    try:
-        for line in open("/etc/proximity-unlock.conf"):
-            if line.strip().startswith("device"):
-                mac = line.split("=", 1)[1].strip().upper()
-    except OSError:
-        pass
+    given = [a.upper() for a in args if ":" in a]
+    numbers = [a for a in args if ":" not in a]
+    timeout = int(numbers[0]) if numbers else 180
+    mac = given[0] if given else None
+    if not mac and not watch:
+        try:
+            conf = open("/etc/proximity-unlock.conf").read()
+        except OSError:
+            conf = ""
+        mac = phone_address(conf, managed_objects(dbus.SystemBus()))
+        if not mac:
+            sys.exit("Which iPhone? Pair it over classic Bluetooth first, then pass its address:\n"
+                     "  python3 le-pair-helper.py AA:BB:CC:DD:EE:FF   (see: bluetoothctl devices)")
     result = pair(mac, watch, timeout)
     if result and watch:
         print(f"Use {result} as watch_device in /etc/proximity-unlock.conf.")

@@ -143,15 +143,16 @@ needs the password. Kill switches turn it off instantly.
 2. **Get the iPhone's LE identity key.** The helper briefly advertises the computer as
    a BLE keyboard. On the iPhone, open Settings > Bluetooth; your computer shows up a
    second time under Other Devices. Tap it and accept the prompts. The helper stops
-   once it sees an LE bond.
+   once it sees an LE bond. If more than one phone is paired, add the iPhone's address.
    ```sh
    python3 le-pair-helper.py
    ```
 3. **Optional, Apple Watch:** run the helper in watch mode. The computer poses as a
    heart-rate strap. On the watch, open Settings > Bluetooth and tap your computer
    under Health Devices (if the computer used to run macOS, the watch may show the old
-   Mac name; forget that entry first). No confirmation is needed. The helper prints
-   the watch's address when it's done.
+   Mac name; forget that entry first). The watch shows no code, so the helper
+   asks whether the device that paired is yours (and removes it if you say no), then
+   prints the watch's address.
    ```sh
    python3 le-pair-helper.py --watch
    ```
