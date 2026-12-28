@@ -83,7 +83,7 @@ systemctl daemon-reload
 systemctl enable proximity-unlock.service
 systemctl restart proximity-unlock.service
 
-sh ./greeter-pam.sh "$GREETER" || echo "WARNING: login-screen part not installed (see above)"
+sh ./greeter-pam.sh "$GREETER" || echo "WARNING: no password-less login at the login screen (see above)"
 
 cat <<EOF
 Installed.

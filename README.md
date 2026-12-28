@@ -227,7 +227,8 @@ password:
 - **KWallet** stays locked after a password-less greeter login.
 - **`/etc/pam.d/plasmalogin`** (only with `--greeter`) is a copy of the vendor file, or of
   your own file there, with one check added. If your file has its own auth rules, it's
-  left alone, because the check would skip them. Uninstalling puts your file back.
+  left alone, because the check would skip them; if the check was already there, it's
+  taken out. Uninstalling puts your file back, with any later edits.
   Re-run `install.sh` after plasma-login-manager updates.
 - **Without full-disk encryption**, someone with physical access can edit these files.
 

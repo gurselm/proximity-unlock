@@ -19,10 +19,19 @@ cp "$T/etc" "$T/first"; run add; run update; cmp -s "$T/etc" "$T/first"; check "
 echo 'session optional pam_new.so' >> "$T/vendor"; run update; grep -q pam_new.so "$T/etc"
 check "update picks up a changed vendor file" $?
 cp "$T/vendor.orig" "$T/vendor"; run update
-echo '# my later edit' >> "$T/etc"; cp "$T/etc" "$T/edited"; run update
-cmp -s "$T/edited" "$T/etc.before-proximity-update" && grep -q "is kept as" "$T/out"
-check "edits made after installing are kept in a copy" $?
-run remove; [ ! -e "$T/etc" ]; check "remove: vendor file applies again" $?
+run remove; [ -z "$(find "$T" -name 'etc*')" ]; check "remove: vendor file applies again, nothing left behind" $?
+
+# edits made after installing
+run add; echo 'session required pam_mine.so' >> "$T/etc"; run update; run update
+grep -q pam_mine.so "$T/etc" && grep -q pam-check.sh "$T/etc"; check "later edit: kept by an update" $?
+run remove; grep -q pam_mine.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"; check "later edit: kept by remove" $?
+reset; run add; echo 'session required pam_mine.so' >> "$T/etc"; run remove
+grep -q pam_mine.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"; check "later edit: kept by remove without an update" $?
+reset; run add; sed -i '1a AUTH required pam_u2f.so' "$T/etc"; run update
+[ $? -ne 0 ] && grep -q pam_u2f.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"
+check "second factor added later: it stays, the check goes" $?
+reset; run add; sed -i '/pam-check.sh/s/^/#/' "$T/etc"; cp "$T/etc" "$T/mine"; run update; cmp -s "$T/etc" "$T/mine"
+check "check commented out by hand: update leaves it off" $?
 
 # the user's own file, same auth rules, one session rule of their own
 reset; { sed 's/  */ /g' "$T/vendor"; echo 'session required pam_mine.so'; } > "$T/etc"; cp "$T/etc" "$T/mine"
@@ -33,9 +42,15 @@ run remove; cmp -s "$T/etc" "$T/mine" && [ ! -e "$T/etc.pre-proximity" ]; check 
 # the user's own auth rules (second factor) must not be bypassed
 reset; { cat "$T/vendor"; echo 'auth required pam_u2f.so'; } > "$T/etc"; cp "$T/etc" "$T/mine"
 run add; [ $? -ne 0 ] && cmp -s "$T/etc" "$T/mine" && [ ! -e "$T/etc.pre-proximity" ]; check "own auth rules: refused, file untouched" $?
+# an older installer put the check on the vendor file and saved the user's own
+mv "$T/etc" "$T/etc.pre-proximity"
+sed '/^auth .*system-login/i # proximity-unlock: password-less login\nauth        requisite   pam_nologin.so\nauth        [success=done default=ignore]  pam_exec.so quiet /usr/local/lib/proximity-unlock/pam-check.sh' "$T/vendor" > "$T/etc"
+run update; [ $? -ne 0 ] && cmp -s "$T/etc" "$T/mine" && grep -q "has been removed" "$T/out"
+check "old install over own auth rules: the user's file is back" $?
+echo '# see proximity-login' >> "$T/etc"; cp "$T/etc" "$T/mine"
 run remove; cmp -s "$T/etc" "$T/mine"; check "remove leaves a file without our check alone" $?
 reset; printf 'auth required pam_unix.so\n' > "$T/vendor"; run add; [ $? -ne 0 ] && [ ! -e "$T/etc" ]
 check "unknown vendor layout: refused, nothing written" $?
-[ -z "$(ls "$T" | grep proximity-new)" ]; check "no temp files left" $?
+[ ! -e "$T/etc.proximity-new" ] && [ ! -e "$T/etc.proximity-live" ]; check "no temp files left" $?
 grep -q '^GREETER=update' "$HERE/../install.sh"; check "install.sh: login screen is opt-in" $?
 exit $fails
