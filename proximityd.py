@@ -49,6 +49,11 @@ def log(msg):
     print(msg, flush=True)
 
 
+def awake():
+    """Seconds that don't count sleep, like the kernel's jiffies."""
+    return time.monotonic()
+
+
 def mono():
     """Seconds on a clock that keeps counting while the computer sleeps
     (CLOCK_BOOTTIME), so readings from before a suspend age correctly."""
@@ -262,14 +267,23 @@ class BackgroundLink:
             self.kick.clear()
 
 
+rssi_doubt = {}  # (mac, addr_type) -> awake() time of the last query, if it failed
+
+
 def read_rssi(mac, addr_type=0):
     """Link RSSI of an existing connection. BR/EDR (addr_type 0) is relative
     to the controller's 'golden range' (0 = inside it); LE (1 = public) is in
-    dBm. Needs root."""
-    r = run(["btmgmt", "conn-info", "-t", str(addr_type), mac], timeout=5)
-    if not r:
+    dBm. Needs root. After a failed query the kernel may answer with an old
+    value (see BleRssi), so the next one waits until that has expired."""
+    key = (mac, addr_type)
+    if key in rssi_doubt and awake() - rssi_doubt[key] < CACHE_SECONDS:
         return None, None
-    m = re.search(r"RSSI (-?\d+)\s+TX power (-?\d+)", r.stdout)
+    r = run(["btmgmt", "conn-info", "-t", str(addr_type), mac], timeout=5)
+    m = re.search(r"RSSI (-?\d+)\s+TX power (-?\d+)", r.stdout) if r else None
+    if m or (r and "Not Connected" in r.stdout + (r.stderr or "")):
+        rssi_doubt.pop(key, None)
+    else:
+        rssi_doubt[key] = awake()
     return (int(m.group(1)), int(m.group(2))) if m else (None, None)
 
 
@@ -294,6 +308,9 @@ def apple_tlvs(eir):
     return out
 
 
+CACHE_SECONDS = 3.1  # how long the kernel may repeat an old link RSSI, see BleRssi
+
+
 class BleRssi:
     """Collects RSSI (dBm) of the phone's BLE advertisements.
 
@@ -305,8 +322,21 @@ class BleRssi:
 
     MGMT_EV_DEVICE_FOUND = 0x0012
     MGMT_EV_CMD_COMPLETE = 0x0001
+    MGMT_EV_CMD_STATUS = 0x0002
     MGMT_OP_GET_CONN_INFO = 0x0031
+    NO_LINK = (0x02, 0x0F, 0x11)  # not connected, adapter off, no adapter
     link_readings = None  # LinkReadings that also gets the link RSSI replies
+
+    # The kernel answers Get Connection Information from a cache for 1-3 s
+    # after it last *asked* the chip, even if the chip never answered. So a
+    # dead chip looks like a steady signal. Once a request fails or stays
+    # unanswered, only replies to requests further apart than that count.
+    asked = None  # awake() time of the last request
+    waiting = False  # ...it has no reply yet
+    spaced = True  # ...its reply can't come from the cache
+    failing = None  # mono() time since when the chip doesn't answer
+    doubt = False  # like failing, but only because the cache may be old
+    heard = None  # mono() time of the last advertisement from any device
 
     def __init__(self, mac, keep_seconds=60):
         self.mac = mac.upper()
@@ -351,9 +381,18 @@ class BleRssi:
         (mgmt Get Connection Information). The reply arrives on the same
         socket and handle() adds it as a reading. Much cheaper than running
         btmgmt every second. addr_type 1 = LE public, index 0 = hci0."""
-        s = self.sock
+        s, now = self.sock, awake()
         if not s:
             return False
+        gap = CACHE_SECONDS if self.asked is None else now - self.asked
+        if self.waiting and gap < 1:
+            return False
+        if self.waiting and self.failing is None:
+            self.failing = mono()
+        spaced = gap >= CACHE_SECONDS
+        if (self.failing is not None or self.doubt) and not spaced:
+            return False
+        self.asked, self.waiting, self.spaced = now, True, spaced
         addr = bytes(int(x, 16) for x in reversed(self.mac.split(":")))
         try:
             s.send(struct.pack("<HHH", self.MGMT_OP_GET_CONN_INFO, index, 7) + addr + bytes([addr_type]))
@@ -368,6 +407,7 @@ class BleRssi:
             self.readings.clear()
             self.apple = None
         self.started = mono()
+        self.doubt = True  # what the kernel has cached is from before, too
 
     def add(self, rssi, now):
         with self.lock:
@@ -375,18 +415,35 @@ class BleRssi:
             while self.readings and now - self.readings[0][0] > self.keep:
                 self.readings.popleft()
 
+    def answered(self, status, now):
+        """A reply to request_conn_info came. True if its RSSI is a real one."""
+        self.waiting = False
+        if status in self.NO_LINK:
+            self.failing, self.doubt = None, False  # nothing cached: the next link starts fresh
+        elif status != 0:
+            self.failing = self.failing or now
+        elif (self.failing is None and not self.doubt) or self.spaced:
+            self.failing, self.doubt = None, False
+            return True
+        return False
+
     def handle(self, pkt, now):
         if len(pkt) < 6:
             return
         opcode, _index, _plen = struct.unpack_from("<HHH", pkt, 0)
+        if opcode == self.MGMT_EV_CMD_STATUS and len(pkt) >= 9:
+            cmd, status = struct.unpack_from("<HB", pkt, 6)
+            if cmd == self.MGMT_OP_GET_CONN_INFO:
+                self.answered(status, now)
+            return
         if opcode == self.MGMT_EV_CMD_COMPLETE:
             # reply to request_conn_info: cmd opcode, status, addr, type, rssi, ...
             if len(pkt) >= 6 + 3 + 10:
                 cmd, status = struct.unpack_from("<HB", pkt, 6)
                 mac = ":".join(f"{b:02X}" for b in reversed(pkt[9:15]))
                 rssi = struct.unpack_from("<b", pkt, 16)[0]
-                if (cmd == self.MGMT_OP_GET_CONN_INFO and status == 0 and mac == self.mac
-                        and rssi not in (127, -127)):
+                if (cmd == self.MGMT_OP_GET_CONN_INFO and mac == self.mac
+                        and self.answered(status, now) and rssi not in (127, -127)):
                     self.add(rssi, now)
                     self.link_last = now
                     if self.link_readings is not None:
@@ -394,6 +451,7 @@ class BleRssi:
             return
         if opcode != self.MGMT_EV_DEVICE_FOUND or len(pkt) < 6 + 14:
             return
+        self.heard = now
         mac = ":".join(f"{b:02X}" for b in reversed(pkt[6:12]))
         addr_type, rssi = pkt[12], struct.unpack_from("<b", pkt, 13)[0]
         if mac != self.mac or addr_type not in (1, 2) or rssi in (127, -127):
@@ -720,7 +778,23 @@ def notify(cfg, title, body):
     return bool(r and r.returncode == 0)
 
 
+def lock_screen_text(cfg, text):
+    """Shows a line for 2 s, on Plasma's lock screen too (like the volume display)."""
+    if not cfg["notify"]:
+        return
+    try:
+        uid = pwd.getpwnam(cfg["user"]).pw_uid
+    except KeyError:
+        return
+    if os.path.exists(f"/run/user/{uid}/bus"):
+        # Not runuser: that opens a login session every time.
+        run(["setpriv", f"--reuid={uid}", f"--regid={pwd.getpwuid(uid).pw_gid}", "--clear-groups",
+             "busctl", f"--address=unix:path=/run/user/{uid}/bus", "--timeout=2", "--auto-start=no", "call", "org.kde.plasmashell", "/org/kde/osdService", "org.kde.osdService",
+             "showText", "ss", "network-bluetooth-inactive", text], timeout=4)
+
+
 class Daemon:
+    BT_GRACE = 15  # seconds
     background_link = True  # tests turn this off to drive the link synchronously
 
     def __init__(self, cfg, now=time.time, elapsed=None):
@@ -757,6 +831,9 @@ class Daemon:
         self.ble = self.disc = self.watch = None
         self.dist_src = None  # "watch" or "iPhone" when a watch is configured
         self.trace_t = mono()  # advertisements already traced
+        self.bt_why, self.bt_since = "", None  # what's wrong with Bluetooth, since when
+        self.bt_dead = None  # mono() time since when the chip doesn't answer
+        self.bt_told, self.bt_noted, self.bt_shown = False, False, None
         self.steps = 0
         if cfg["distance"] == "ble":
             self.ble = BleRssi(cfg["device"])
@@ -869,6 +946,10 @@ class Daemon:
             if far:
                 self.far_why = why
             return near, rssi, far
+        if self.resumed_at is not None and mono() - self.resumed_at < CACHE_SECONDS + 0.5:
+            # read_rssi can't answer yet; that's no sign of being away.
+            self.blocker = "waiting for a fresh signal"
+            return False, None, False
         rssi, tx = read_rssi(self.cfg["device"])
         self.rssi.append(rssi)
         vals = [v for v in self.rssi if v is not None]
@@ -1084,6 +1165,9 @@ class Daemon:
         log(f"resumed after {gap:.0f}s asleep")
         self.resumed_at, self.blocker_logged = mono(), None
         self.steps = 0  # re-check LE discovery in this step
+        self.bt_since, self.bt_shown = None, None  # the driver may still be coming back
+        for key in list(rssi_doubt) + [(self.cfg["device"], 0)]:
+            rssi_doubt[key] = awake()
         self.forget_link()
         for keeper in (self.link, self.link_keeper):
             if hasattr(keeper, "wake"):
@@ -1093,6 +1177,46 @@ class Daemon:
                 log("sleep: counting as away")
             self.present, self.seen_away = False, True
             self.near_run, self.far_since = 0, None
+
+    def check_bluetooth(self, now):
+        """Say so when Bluetooth itself is broken, not just your devices away:
+        on the lock screen while it's locked, and once as a notification."""
+        if self.disc is None:
+            return
+        t, asked, failing = mono(), getattr(self.watch, "asked", None), getattr(self.watch, "failing", None)
+        alive = max(getattr(self.ble, "heard", None) or 0, getattr(self.watch, "link_last", None) or 0)
+        if failing is not None and asked is not None and awake() - asked < 10 and t - failing >= 5 and t - alive >= 10:
+            self.bt_dead = self.bt_dead or t
+        # Once the links are gone nobody asks the chip any more, so this stays
+        # until there's a sign of life.
+        if self.bt_dead is not None and alive > self.bt_dead:
+            self.bt_dead = None
+        if not self.disc_ok:
+            why = "the adapter is off or missing"
+        elif self.bt_dead is not None:
+            why = "the chip doesn't answer"
+        else:
+            if self.bt_told:
+                log("Bluetooth works again")
+            self.bt_since, self.bt_told, self.bt_noted, self.bt_shown = None, False, False, None
+            return
+        self.bt_why = why
+        if self.bt_since is None:
+            self.bt_since = t
+        if t - self.bt_since < self.BT_GRACE:
+            return
+        if not self.bt_told:
+            log(f"Bluetooth isn't working: {why}")
+            self.bt_told = True
+        if any((self.sessions or {}).values()):
+            every = 6 if t - self.bt_since < 120 else 30
+            if self.bt_shown is None or t - self.bt_shown >= every:
+                self.bt_shown = t
+                lock_screen_text(self.cfg, "Bluetooth isn't working: use your password")
+        elif self.sessions and not self.bt_noted:
+            self.bt_noted = True
+            self.pending_notes.append((now, now + 60, "Bluetooth isn't working",
+                                       f"No unlocking by proximity until it's back ({why})."))
 
     def step(self):
         now, elapsed = self.now(), self.elapsed()
@@ -1120,6 +1244,7 @@ class Daemon:
         self.prev_far = far
         edge = self.update_presence(near, far, elapsed)
         self.log_blocker()
+        self.check_bluetooth(now)
         if self.watch and not self.present and self.cfg["trace"]:
             self.trace_away()
         if self.ble:

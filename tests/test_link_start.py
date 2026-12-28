@@ -33,6 +33,7 @@ rssi = [2]; p.read_rssi = lambda mac, t=0: (rssi[0], 4)
 clock, slept = [3_000_000.0], [0.0]
 p.boot_time = lambda: 2_999_000
 p.slept_total = lambda: slept[0]
+p.mono = lambda: clock[0]
 p.kill_switch_on = lambda u: kill[0]
 p.graphical_sessions = lambda u: dict(sess)
 p.notify = lambda *a: True

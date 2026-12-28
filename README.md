@@ -110,6 +110,11 @@ needs the password. Kill switches turn it off instantly.
   the near threshold, or the watch locks, it's `denied` at the next check (`interval`),
   even while the desktop still counts you as present.
 - **Every unlock or login** goes to the journal and shows a desktop notification.
+- **If Bluetooth itself stops working** for 15 s, Plasma's lock screen says "Bluetooth
+  isn't working: use your password" now and then, and you get one notification once
+  you're in. `notify = no` turns both off. It notices a missing or switched-off adapter,
+  and a chip that stops answering while the watch's link is up (`watch_link_rssi`); not
+  with `distance = classic`.
 
 `sudo`, polkit, SSH and KWallet still need your password.
 
