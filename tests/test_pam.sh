@@ -36,6 +36,9 @@ state allowed "$now";            expect 0 "allowed + fresh -> login"
 [ -s "$T/run/pam-login" ] && { passes=$((passes + 1)); echo "PASS login stamps pam-login"; } \
                          || { fails=$((fails + 1)); echo "FAIL login stamps pam-login"; }
 state allowed $((now - 30));     expect 1 "allowed but stale (daemon dead) -> password"
+state allowed $((now + 600));    expect 1 "time in the future (clock set back) -> password"
+state allowed "";                expect 1 "no time -> password"
+state allowed soon;              expect 1 "time is not a number -> password"
 state denied "$now" away;        expect 1 "denied -> password"
 state allowed "$now";            expect 1 "other user -> password" PAM_USER=someone
 state allowed "$now";            expect 1 "remote login -> password" PAM_RHOST=10.0.0.5

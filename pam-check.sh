@@ -22,7 +22,9 @@ home=$(getent passwd "$PAM_USER" | cut -d: -f6)
 [ "$(stat -c %u "$STATE")" = 0 ] || exit 1
 read -r status ts _ < "$STATE" || exit 1
 now=$(date +%s)
-[ "$status" = allowed ] && [ $((now - ts)) -le $MAX_AGE ] || exit 1
+case "$ts" in ''|*[!0-9]*) exit 1 ;; esac
+age=$((now - ts))   # negative: the clock was set back, so the age is unknown
+[ "$status" = allowed ] && [ "$age" -ge 0 ] && [ "$age" -le $MAX_AGE ] || exit 1
 
 echo "$now" > "$RUN/pam-login.tmp" && mv "$RUN/pam-login.tmp" "$RUN/pam-login"
 logger -t proximity-unlock "password-less login for $PAM_USER via Bluetooth proximity ($PAM_SERVICE)"

@@ -69,7 +69,26 @@ def run(cmd, timeout=10):
 
 # ---------------------------------------------------------------- config
 
+LIMITS = {  # smallest and largest value that makes sense
+    "near_samples": (1, 100), "far_samples": (1, 100), "window": (1, 100), "ble_min_readings": (1, 100),
+    "interval": (0.2, 60), "idle_interval": (0.2, 60), "ble_window_seconds": (1, 60),
+    "ble_away_seconds": (0, 3600), "ble_silent_seconds": (1, 86400), "watch_flag_max_age": (1, 86400),
+    "max_password_age_hours": (0.01, 8760),
+}
+
+
 def load_config(path=CONFIG_PATH):
+    try:
+        cfg = read_config(path)
+    except ValueError as e:
+        sys.exit(f"bad value in {path}: {e}")
+    for key, (low, high) in LIMITS.items():
+        if not low <= cfg[key] <= high:  # also refuses nan
+            sys.exit(f"{key} in {path} must be between {low} and {high}, not {cfg[key]}")
+    return cfg
+
+
+def read_config(path):
     cp = configparser.ConfigParser()
     if not cp.read(path):
         sys.exit(f"cannot read {path}")
@@ -626,6 +645,8 @@ def password_policy(cfg, now):
     last = read_ts(LAST_PASSWORD_FILE)
     if last is None or last < boot_time():
         return False, "no-password-since-boot"
+    if not now - last >= 0:  # the clock was set back: the real age is unknown
+        return False, "password-time-in-future"
     if now - last > cfg["max_password_age_hours"] * 3600:
         return False, "password-too-old"
     return True, "ok"
@@ -933,7 +954,7 @@ class Daemon:
             if self.present and self.far_since is not None:
                 log(f"still here after {now - self.far_since:.0f}s")
             self.far_run, self.far_since = 0, None
-        if not self.present and self.near_run >= self.cfg["near_samples"]:
+        if near and not self.present and self.near_run >= self.cfg["near_samples"]:
             self.present = True
             edge, self.seen_away = self.seen_away, False
             log("device near" if edge else "device near (not seen away since start: no unlock)")
