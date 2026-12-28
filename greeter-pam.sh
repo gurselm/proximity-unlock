@@ -32,7 +32,8 @@ keep_copy() {
     n=1
     while [ -e "$ETC.before-proximity-$n" ]; do n=$((n + 1)); done
     cp -p "$1" "$ETC.before-proximity-$n"
-    echo "Login screen: a copy of $1 is kept as $ETC.before-proximity-$n"
+    from=$1; if [ "$from" = "$live" ]; then from=$ETC; fi
+    echo "Login screen: a copy of $from is kept as $ETC.before-proximity-$n"
 }
 # An earlier file of yours that isn't used any more must not come back later.
 retire_saved() {
@@ -42,6 +43,7 @@ retire_saved() {
 }
 # Makes $src the active file again, without the check.
 put_back() {
+    keep_lost
     if [ "$src" = "$SAVED" ]; then mv "$SAVED" "$ETC"
     elif [ "$src" = "$VENDOR" ] && [ -f "$VENDOR" ]; then rm -f "$ETC"
     else   # also when the vendor's file is gone: without any file nobody can log in
@@ -51,22 +53,40 @@ put_back() {
     rm -f "$BASE"
 }
 same_auth() { [ "$(auth_rules "$1")" = "$(auth_rules "$2")" ]; }
+# Whether $1 has a line that's in none of the other files.
+has_own_lines() {
+    f=$1; shift
+    cat "$@" | grep -qvxFf /dev/stdin "$f"
+}
 # Installers before X.proximity-base always put the check on the vendor's file
-# of that day, whatever yours was. Sets $src for such an install.
+# of that day, whatever yours was. Sets $src for such an install, and $lost if
+# the active file isn't used and may have edits of yours.
 old_install() {
-    if [ -f "$SAVED" ]; then
+    if [ -f "$SAVED" ] && [ ! -f "$VENDOR" ]; then
+        src=$SAVED   # unless the active file has all its login rules, and maybe more
+        auth_rules "$live" > "$tmp"
+        if ! auth_rules "$SAVED" | grep -qvxFf "$tmp"; then src=$live; fi
+    elif [ -f "$SAVED" ]; then
         src=$SAVED
-        [ -f "$VENDOR" ] || return 0
-        # Rules you added to the active file since count, unless the saved one has its own.
-        if same_auth "$SAVED" "$VENDOR" && ! same_auth "$live" "$VENDOR"; then src=$live
-        elif ! cmp -s "$live" "$VENDOR"; then keep_copy "$live"; fi
-    elif [ -f "$VENDOR" ] && same_auth "$live" "$VENDOR" && ! grep -qvxFf "$VENDOR" "$live"; then
-        src=$VENDOR   # nothing in it that the vendor's file doesn't have
+        # Edits to the active file since count, unless the saved one has its own login rules.
+        if same_auth "$SAVED" "$VENDOR" && { ! same_auth "$live" "$VENDOR" || has_own_lines "$live" "$VENDOR" "$SAVED"; }; then
+            src=$live
+            echo "Login screen: $ETC has lines of its own, so it's used, not your earlier $SAVED."
+        fi
+    elif [ -f "$VENDOR" ] && same_auth "$live" "$VENDOR" && ! has_own_lines "$live" "$VENDOR"; then
+        src=$VENDOR
     else
         src=$live
         echo "Login screen: $ETC has lines that $VENDOR doesn't, so it's treated as your own file."
         echo "Login screen: if you never edited it, delete it and run install.sh --greeter again."
     fi
+    if [ "$src" != "$live" ] && ! cmp -s "$live" "$src" && ! cmp -s "$live" "$VENDOR"; then lost=yes; fi
+}
+keep_lost() {
+    [ -n "$lost" ] || return 0
+    keep_copy "$live"
+    echo "Login screen: that's the file active until now; edits you made to it are only in that copy."
+    lost=
 }
 
 case "${1:-}" in
@@ -76,12 +96,13 @@ update|remove) active || exit 0 ;;
 esac
 
 # What the check belongs on: the vendor's file or your own.
-src=$VENDOR
+src=$VENDOR; lost=
 if [ -f "$ETC" ]; then
     strip "$ETC" > "$live"
     if active && [ ! -f "$BASE" ]; then old_install
     elif active && cmp -s "$live" "$BASE"; then   # not edited since
-        if [ -f "$SAVED" ]; then src=$SAVED; fi
+        if [ -f "$SAVED" ]; then src=$SAVED
+        elif grep -q '^# proximity-unlock:.*your own file' "$ETC"; then src=$live; fi
     else
         src=$live
     fi
@@ -114,9 +135,10 @@ if [ "$src" != "$VENDOR" ] && ! same_auth "$src" "$VENDOR"; then
     exit 1
 fi
 
-awk '
+own=; if [ "$src" != "$VENDOR" ]; then own=" (added to your own file)"; fi
+awk -v own="$own" '
     !done && /^auth[ \t]+include[ \t]+system-login/ {
-        print "# proximity-unlock: password-less login while the paired Bluetooth device is near"
+        print "# proximity-unlock: password-less login while the paired Bluetooth device is near" own
         print "auth        requisite   pam_nologin.so"
         print "auth        [success=done default=ignore]  pam_exec.so quiet /usr/local/lib/proximity-unlock/pam-check.sh"
         done=1
@@ -125,6 +147,7 @@ awk '
 ' "$src" > "$tmp"
 grep -q pam-check.sh "$tmp" || unchanged "no 'auth include system-login' in $src"
 chmod 644 "$tmp"
+keep_lost
 if [ "$src" = "$live" ]; then   # your own file: what "remove" puts back
     if [ -f "$SAVED" ] && ! cmp -s "$SAVED" "$live"; then keep_copy "$SAVED"; fi
     cp "$live" "$SAVED"

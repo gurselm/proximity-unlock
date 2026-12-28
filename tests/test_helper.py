@@ -100,12 +100,30 @@ objects.clear(); script[:] = [leave(lambda: (_ for _ in ()).throw(KeyboardInterr
 check("Ctrl-C before the question: a device that just paired is removed", pair(True, answers()) is None and not objects)
 import signal
 for name in ("SIGTERM", "SIGHUP"):
-    sig = getattr(signal, name); before = signal.getsignal(sig)
+    sig = getattr(signal, name); got = []; before = lambda *a: got.append(1); signal.signal(sig, before)
     objects.clear(); script[:] = [leave(lambda: os.kill(os.getpid(), sig))]
     check(f"{name} while waiting: removed too", pair(True, answers()) is None and not objects)
     def closed(a, n): os.kill(os.getpid(), sig); return True
     objects.clear(); script[:] = [visit]
     check(f"{name} at the question: removed too", pair(True, closed) is None and not objects and signal.getsignal(sig) == before)
+    check(f"...and {name} is passed on afterwards", len(got) == 2)
+
+class Closed:   # stdout once the terminal is gone
+    def write(self, s): raise OSError(5, "EIO")
+    flush = lambda self: None
+def terminal_closed(): sys.stdout = Closed(); os.kill(os.getpid(), signal.SIGHUP)
+real_stdout = sys.stdout
+objects.clear(); script[:] = [lambda: (visits("/w", "Saat"), visits("/n", "Neighbour"), terminal_closed())]
+try: r = pair(True, answers())
+finally: sys.stdout = real_stdout
+check("terminal closed: all removed, not left pairable", r is None and not objects and pairable == [True, False])
+objects.clear(); script[:] = []
+real_loop = Loop.run
+def late(self): os.kill(os.getpid(), signal.SIGTERM); real_loop(self)
+signal.signal(signal.SIGTERM, lambda *a: None)
+ticks = []; Loop.run = late; script[:] = [lambda: ticks.append(1)] * 5
+r = pair(True, answers()); Loop.run = real_loop; script[:] = []
+check("a signal before the loop runs isn't lost", r is None and not ticks)
 
 objects.clear(); path = h.ADAPTER + "/dev_" + PHONE.replace(":", "_"); objects[path] = phone
 script[:] = [lambda: phone.__setitem__("org.bluez.Bearer.LE1", {})]

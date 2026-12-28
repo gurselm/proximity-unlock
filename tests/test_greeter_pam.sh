@@ -69,9 +69,26 @@ grep -q pam_u2f.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"; check "same with
 old_install ''; echo '-session optional pam_new.so' >> "$T/vendor"; run update; grep -q pam_new.so "$T/etc" && grep -q pam-check.sh "$T/etc"
 check "old install: a changed vendor file is picked up" $?
 echo '-session optional pam_new2.so' >> "$T/vendor"; run update; grep -q pam_new2.so "$T/etc"; check "...and the next change too" $?
-run remove; [ -z "$(find "$T" -name 'etc*')" ]; check "...and remove leaves nothing behind" $?
+run remove; [ -z "$(find "$T" -name 'etc*' ! -name '*.before-proximity-*')" ]; check "...and remove leaves only the copy" $?
 old_install ''; echo 'session optional pam_mine.so' >> "$T/etc"; run update; grep -q pam_mine.so "$T/etc" && grep -q "treated as your own" "$T/out"
 check "old install, unknown line in the active file: kept, and said so" $?
+old_install 'session optional pam_first.so'; echo 'account required pam_access.so' >> "$T/etc"; run update
+grep -q pam_access.so "$T/etc" && grep -q pam-check.sh "$T/etc" && grep -q pam_first.so "$T"/etc.before-proximity-1 && grep -q "lines of its own" "$T/out"
+check "old install with a saved file: a later edit of the active file stays active" $?
+old_install 'session optional pam_first.so'; run update; grep -q pam_first.so "$T/etc" && grep -q pam-check.sh "$T/etc"
+check "old install with a saved file, not edited: the saved one is used again" $?
+old_install 'session optional pam_first.so'; echo "$OWN" >> "$T/etc"; mv "$T/vendor" "$T/v"; run remove; mv "$T/v" "$T/vendor"
+grep -q pam_u2f.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"; check "same without a vendor file: a second factor added later stays" $?
+old_install "$OWN"; mv "$T/vendor" "$T/v"; run remove; mv "$T/v" "$T/vendor"; cmp -s "$T/etc" "$T/mine"
+check "...and one in the saved file comes back" $?
+old_install ''; sed -i '/^session/d' "$T/etc"; echo '# x' >> "$T/vendor"; run update; grep -q "only in that copy" "$T/out" && [ -f "$T/etc.before-proximity-1" ]
+check "old install, a line deleted from the active file: a copy is kept" $?
+cp "$T/vendor.orig" "$T/vendor"
+reset; { cat "$T/vendor"; echo 'account required pam_access.so'; } > "$T/etc"; cp "$T/etc" "$T/mine"; run add; rm "$T/etc.pre-proximity"; run update
+grep -q pam_access.so "$T/etc" && grep -q pam-check.sh "$T/etc"; check "own file, its saved copy deleted: still kept by an update" $?
+rm "$T/etc.pre-proximity"; run remove; cmp -s "$T/etc" "$T/mine"; check "...and by remove" $?
+reset; run add; sed -i 's/pam_kwallet5/pam_kwallet6/' "$T/vendor"; run update; grep -q pam_kwallet6 "$T/etc" && ! grep -q pam_kwallet5 "$T/etc"
+check "a line changed in the vendor file is picked up" $?
 cp "$T/vendor.orig" "$T/vendor"
 
 reset; run add; mv "$T/vendor" "$T/v"; run remove; [ -f "$T/etc" ] && ! grep -q pam-check.sh "$T/etc" && grep -q system-login "$T/etc"

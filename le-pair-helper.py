@@ -18,6 +18,7 @@ Usage: python3 le-pair-helper.py [IPHONE_ADDRESS] [--watch] [timeout_seconds]
 The iPhone's address comes from the config, or is the only paired phone.
 """
 
+import os
 import re
 import signal
 import sys
@@ -218,7 +219,7 @@ def confirm_watch(addr, name):
     try:
         a = input(f"'{name or 'no name'}' ({addr}) paired. Is this your watch, and did you just tap\n"
                   "this computer on it? [y/N] ")
-    except EOFError:
+    except (EOFError, OSError):  # nobody there, or the terminal is closed
         return False
     return a.strip().lower() in ("y", "yes")
 
@@ -233,6 +234,14 @@ def has_le_bond(bus, mac):
     return "org.bluez.Bearer.LE1" in intro
 
 
+def say(text):
+    """print, also when the terminal has been closed: cleaning up goes on."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
 def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
     """Advertise until the iPhone (mac) gets an LE bond, or (watch=True) until a
     new device bonds and confirm(address, name) says it's the user's. Returns
@@ -245,14 +254,14 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
     was_pairable = bool(props.Get("org.bluez.Adapter1", "Pairable"))
     props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
 
-    state = {"t": 0, "result": None, "new": None, "failed": False, "asking": False}
+    state = {"t": 0, "result": None, "new": None, "failed": False, "asking": False, "signal": None}
     app, adv = Application(bus, watch), Advertisement(bus, watch)
     before = bonded_le_devices(bus)
     gatt = dbus.Interface(adapter, "org.bluez.GattManager1")
     advm = dbus.Interface(adapter, "org.bluez.LEAdvertisingManager1")
 
     def fail(e):
-        print(f"error: {e}")
+        say(f"error: {e}")
         state["failed"] = True
         loop.quit()
 
@@ -264,12 +273,12 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
              "On the iPhone: Settings > Bluetooth > tap this computer under Other Devices\n"
              "(it shows up there a second time, by its Bluetooth name),\n"
              "then accept the pairing prompts on the iPhone and on the computer.")
-    advm.RegisterAdvertisement(ADV, {}, reply_handler=lambda: print(
+    advm.RegisterAdvertisement(ADV, {}, reply_handler=lambda: say(
         f"Advertising as a {'heart-rate strap' if watch else 'keyboard'}.\n" + howto),
         error_handler=fail)
 
-    def stop(*_):  # ended or terminal closed: clean up, like Ctrl-C
-        state["failed"] = True
+    def stop(signum, _frame):  # ended or terminal closed: clean up first
+        state["failed"], state["signal"] = True, signum
         loop.quit()
         if state["asking"]:
             raise KeyboardInterrupt
@@ -284,7 +293,7 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
             agentm.RegisterAgent(AGENT, "NoInputNoOutput")
             agentm.RequestDefaultAgent(AGENT)
         except dbus.exceptions.DBusException as e:
-            print(f"warning: could not register pairing agent: {e.get_dbus_message()}")
+            say(f"warning: could not register pairing agent: {e.get_dbus_message()}")
 
     def on_props(iface, changed, invalidated, path=None):
         # The watch connects as central but may never start pairing itself.
@@ -300,10 +309,10 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
         if addr in before or path in asked or props.get("Paired"):
             return
         asked.add(path)
-        print(f"{addr} connected, asking it to pair...")
+        say(f"{addr} connected, asking it to pair...")
         dbus.Interface(dev, "org.bluez.Device1").Pair(
-            reply_handler=lambda: print(f"{addr} paired."),
-            error_handler=lambda e: (print(f"{addr} pairing failed: {e.get_dbus_message()}"),
+            reply_handler=lambda: say(f"{addr} paired."),
+            error_handler=lambda e: (say(f"{addr} pairing failed: {e.get_dbus_message()}"),
                                      asked.discard(path)),
             timeout=60)
 
@@ -312,18 +321,21 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
             asked.discard(path)  # the agent doesn't accept it any more
             try:
                 dbus.Interface(adapter, "org.bluez.Adapter1").RemoveDevice(path)
-                print(f"Removed {name or addr} again.")
+                say(f"Removed {name or addr} again.")
                 return
             except dbus.exceptions.DBusException as e:
-                print(f"Could not remove {addr}: {e.get_dbus_message()}.")
+                say(f"Could not remove {addr}: {e.get_dbus_message()}.")
         before[addr] = (path, name)  # still paired: don't ask about it again
-        print(f"{name or addr} is not used, but stays paired. To remove it: bluetoothctl remove {addr}")
+        say(f"{name or addr} is not used, but stays paired. To remove it: bluetoothctl remove {addr}")
 
     match = bus.add_signal_receiver(on_props, dbus_interface=DBUS_PROP,
                                     signal_name="PropertiesChanged", path_keyword="path")
 
     def tick():
         state["t"] += 2
+        if state["failed"]:  # before the loop ran
+            loop.quit()
+            return False
         if watch:
             new = {a: v for a, v in bonded_le_devices(bus).items() if a not in before}
             if new:
@@ -331,12 +343,12 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
                 loop.quit()
                 return False
         elif mac and has_le_bond(bus, mac):
-            print(f"Done: {mac} now has an LE bond (IRK stored).")
+            say(f"Done: {mac} now has an LE bond (IRK stored).")
             state["result"] = mac
             loop.quit()
             return False
         if state["t"] >= timeout:
-            print("Timed out without an LE bond.")
+            say("Timed out without an LE bond.")
             loop.quit()
             return False
         return True
@@ -358,11 +370,11 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
                 if not yes:  # refused, or Ctrl-C at the question
                     refuse(a, path, name)
             if yes:
-                print(f"Done: {name or 'device'} bonded over LE as {a}.")
+                say(f"Done: {name or 'device'} bonded over LE as {a}.")
                 state["result"] = a
                 asked.discard(path)
                 break
-            print("Still waiting for your watch...")
+            say("Still waiting for your watch...")
     except KeyboardInterrupt:
         pass
     # Whatever else we asked to pair and nobody confirmed, finished or not.
@@ -370,7 +382,7 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
         asked.discard(path)
         try:
             dbus.Interface(adapter, "org.bluez.Adapter1").RemoveDevice(path)
-            print(f"Removed {str(path)[-17:].replace('_', ':')}, which was not confirmed.")
+            say(f"Removed {str(path)[-17:].replace('_', ':')}, which was not confirmed.")
         except dbus.exceptions.DBusException:
             pass  # already gone
     for s, handler in old_handlers.items():
@@ -389,7 +401,9 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
             obj.remove_from_connection()
         except (LookupError, ValueError):
             pass
-    print("Stopped advertising.")
+    say("Stopped advertising.")
+    if state["signal"]:
+        os.kill(os.getpid(), state["signal"])  # what it would have done without us
     return state["result"]
 
 
