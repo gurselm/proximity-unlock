@@ -1,15 +1,16 @@
 #!/bin/sh
-# Usage: sudo ./install.sh AA:BB:CC:DD:EE:FF [--watch WATCH_MAC] [--user NAME] [--no-greeter]
+# Usage: sudo ./install.sh AA:BB:CC:DD:EE:FF [--watch WATCH_MAC] [--user NAME] [--greeter|--no-greeter]
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
-USAGE="usage: sudo $0 MAC [--watch WATCH_MAC] [--user NAME] [--no-greeter]"
+USAGE="usage: sudo $0 MAC [--watch WATCH_MAC] [--user NAME] [--greeter|--no-greeter]"
 MAC_RE='^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
 MAC=$(echo "${1:-}" | tr a-f A-F); [ $# -gt 0 ] && shift
 echo "$MAC" | grep -Eq "$MAC_RE" || { echo "$USAGE"; exit 1; }
-GREETER=yes; WATCH=; USER_NAME=${SUDO_USER:-}; USER_SET=no
+GREETER=update; WATCH=; USER_NAME=${SUDO_USER:-}; USER_SET=no
 while [ $# -gt 0 ]; do
     case "$1" in
-        --no-greeter) GREETER=no ;;
+        --greeter) GREETER=add ;;         # password-less login screen (experimental)
+        --no-greeter) GREETER=remove ;;   # neither: only refresh it if already there
         --user) USER_NAME=${2:-}; USER_SET=yes; shift ;;
         --watch) WATCH=$(echo "${2:-}" | tr a-f A-F); shift
                  echo "$WATCH" | grep -Eq "$MAC_RE" || { echo "$USAGE"; exit 1; } ;;
@@ -82,33 +83,7 @@ systemctl daemon-reload
 systemctl enable proximity-unlock.service
 systemctl restart proximity-unlock.service
 
-if [ "$GREETER" = yes ]; then
-    # /etc/pam.d/X overrides /usr/lib/pam.d/X. Copy the vendor file and add our
-    # check before the password stack. On failure it falls through to password.
-    if [ -f /etc/pam.d/plasmalogin ] && ! grep -qE 'proximity-(unlock|login)' /etc/pam.d/plasmalogin; then
-        cp /etc/pam.d/plasmalogin /etc/pam.d/plasmalogin.pre-proximity
-    fi
-    awk '
-        !done && /^auth[ \t]+include[ \t]+system-login/ {
-            print "# proximity-unlock: password-less login while the paired Bluetooth device is near"
-            print "auth        requisite   pam_nologin.so"
-            print "auth        [success=done default=ignore]  pam_exec.so quiet /usr/local/lib/proximity-unlock/pam-check.sh"
-            done=1
-        }
-        { print }
-    ' /usr/lib/pam.d/plasmalogin > /etc/pam.d/plasmalogin.new
-    grep -q pam-check.sh /etc/pam.d/plasmalogin.new || { echo "could not patch PAM file"; rm /etc/pam.d/plasmalogin.new; exit 1; }
-    mv /etc/pam.d/plasmalogin.new /etc/pam.d/plasmalogin
-    echo "Greeter PAM override written to /etc/pam.d/plasmalogin"
-elif grep -qE 'proximity-(unlock|login)' /etc/pam.d/plasmalogin 2>/dev/null; then
-    # Greeter part not wanted (any more): put the original back.
-    if [ -f /etc/pam.d/plasmalogin.pre-proximity ]; then
-        mv /etc/pam.d/plasmalogin.pre-proximity /etc/pam.d/plasmalogin
-    else
-        rm /etc/pam.d/plasmalogin   # vendor /usr/lib/pam.d/plasmalogin applies again
-    fi
-    echo "Greeter PAM override removed"
-fi
+sh ./greeter-pam.sh "$GREETER" || echo "WARNING: login-screen part not installed (see above)"
 
 cat <<EOF
 Installed.

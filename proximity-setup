@@ -313,13 +313,12 @@ def install(mac, watch, user, greeter):
     cmd = ["sh", os.path.join(HERE, "install.sh"), mac, "--user", user]
     if watch:
         cmd += ["--watch", watch]
-    if not greeter:
-        cmd.append("--no-greeter")
+    cmd.append("--greeter" if greeter else "--no-greeter")
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         fail("Installing failed:\n" + r.stdout + r.stderr)
     for line in (r.stdout + r.stderr).splitlines():
-        if line.startswith("WARNING") or "PAM override" in line:
+        if line.startswith(("WARNING", "Login screen:")) or "PAM override" in line:
             say("  " + line)
 
 

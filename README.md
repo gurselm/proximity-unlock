@@ -156,7 +156,8 @@ needs the password. Kill switches turn it off instantly.
    python3 le-pair-helper.py --watch
    ```
 4. **Install** with the iPhone's address (and the watch's). The user comes from
-   `sudo`, or pass `--user NAME`. `--no-greeter` skips the login-screen part.
+   `sudo`, or pass `--user NAME`. `--greeter` adds the experimental password-less login
+   screen, `--no-greeter` removes it; without either, an existing one is only refreshed.
    ```sh
    sudo ./install.sh AA:BB:CC:DD:EE:FF --watch 11:22:33:44:55:66
    ```
@@ -223,7 +224,9 @@ password:
   sudo install -m755 contrib/t2-bluetooth-sleep /usr/lib/systemd/system-sleep/
   ```
 - **KWallet** stays locked after a password-less greeter login.
-- **`/etc/pam.d/plasmalogin`** is a copy of the vendor file with one check added.
+- **`/etc/pam.d/plasmalogin`** (only with `--greeter`) is a copy of the vendor file, or of
+  your own file there, with one check added. If your file has its own auth rules, it's
+  left alone, because the check would skip them. Uninstalling puts your file back.
   Re-run `install.sh` after plasma-login-manager updates.
 - **Without full-disk encryption**, someone with physical access can edit these files.
 
@@ -235,7 +238,7 @@ tests/run.sh      # add -v to list every check
 
 No root or Bluetooth needed: the phone, watch, sessions and clock are faked. Covers
 the presence rules (near/away hysteresis, restart, kill switch, watch lock state),
-BLE event and Apple Nearby Info parsing, and `pam-check.sh` on a copy pointed at a
+BLE event and Apple Nearby Info parsing, and the login-screen scripts on files in a
 temp dir.
 
 ## Prior work and credits
