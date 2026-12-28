@@ -629,7 +629,8 @@ def password_policy(cfg, now):
 
 
 def graphical_sessions(user):
-    """{session_id: locked_bool} for the user's local graphical sessions.
+    """{session_id: locked_bool} for the user's local graphical sessions, or
+    None if they can't be read (which is not the same as "no sessions").
     Asks logind over D-Bus (no process per check); loginctl as a fallback."""
     try:
         return sessions_dbus(user)
@@ -658,7 +659,7 @@ def sessions_loginctl(user):
     r = run(["loginctl", "list-sessions", "--no-legend"])
     out = {}
     if not r or r.returncode != 0:
-        return out
+        return None
     for line in r.stdout.splitlines():
         parts = line.split()
         if len(parts) < 3 or parts[2] != user:
@@ -666,8 +667,8 @@ def sessions_loginctl(user):
         sid = parts[0]
         p = run(["loginctl", "show-session", sid, "-p", "Type", "-p", "LockedHint",
                  "-p", "Remote", "-p", "State"])
-        if not p:
-            continue
+        if not p or p.returncode != 0:
+            return None
         props = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         if props.get("Type") in ("wayland", "x11") and props.get("Remote") == "no" \
                 and props.get("State") != "closing":
@@ -717,6 +718,7 @@ class Daemon:
         self.silent_gone = False  # silence already lasted ble_silent_seconds: gone now
         self.present = False
         self.seen_away = False  # unlock only after the phone was really seen away
+        self.sessions_unknown = False  # the last poll failed
         self.sessions = None  # unknown until first poll; pre-existing ones are ignored
         self.our_unlocks = {}  # sid -> time we unlocked it
         self.pending_notes = []  # (due_time, deadline, title, body)
@@ -950,7 +952,14 @@ class Daemon:
     # --- sessions: learn about real password authentications
     def track_sessions(self, now):
         cur = graphical_sessions(self.cfg["user"])
-        if self.sessions is None:
+        if cur is None:
+            if not self.sessions_unknown:
+                log("cannot read the session list")
+            self.sessions_unknown = True  # keep the last known sessions
+            return
+        missed, self.sessions_unknown = self.sessions_unknown, False
+        if self.sessions is None or missed:
+            # What changed while we couldn't look proves nothing about a password.
             self.sessions = cur
             return
         for sid, locked in cur.items():

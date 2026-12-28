@@ -96,7 +96,8 @@ from that connection's signal. It's weaker than the default:
 
 **Policy:** proximity is only allowed if you've typed your real password since boot
 and within `max_password_age_hours` (default 12). The daemon notices password logins
-and lock-screen unlocks itself; the timestamp lives in `/run`, so a reboot always
+and lock-screen unlocks itself (what happens while it can't read the session list
+doesn't count); the timestamp lives in `/run`, so a reboot always
 needs the password. Kill switches turn it off instantly.
 
 **Actions:**
