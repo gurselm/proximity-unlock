@@ -34,12 +34,39 @@ keep_copy() {
     cp -p "$1" "$ETC.before-proximity-$n"
     echo "Login screen: a copy of $1 is kept as $ETC.before-proximity-$n"
 }
+# An earlier file of yours that isn't used any more must not come back later.
+retire_saved() {
+    [ -f "$SAVED" ] || return 0
+    cmp -s "$SAVED" "$live" || keep_copy "$SAVED"
+    rm -f "$SAVED"
+}
 # Makes $src the active file again, without the check.
 put_back() {
-    if [ "$src" = "$VENDOR" ]; then rm -f "$ETC"
-    elif [ "$src" = "$SAVED" ]; then mv "$SAVED" "$ETC"
-    else chmod 644 "$live"; mv "$live" "$ETC"; fi
+    if [ "$src" = "$SAVED" ]; then mv "$SAVED" "$ETC"
+    elif [ "$src" = "$VENDOR" ] && [ -f "$VENDOR" ]; then rm -f "$ETC"
+    else   # also when the vendor's file is gone: without any file nobody can log in
+        retire_saved
+        chmod 644 "$live"; mv "$live" "$ETC"
+    fi
     rm -f "$BASE"
+}
+same_auth() { [ "$(auth_rules "$1")" = "$(auth_rules "$2")" ]; }
+# Installers before X.proximity-base always put the check on the vendor's file
+# of that day, whatever yours was. Sets $src for such an install.
+old_install() {
+    if [ -f "$SAVED" ]; then
+        src=$SAVED
+        [ -f "$VENDOR" ] || return 0
+        # Rules you added to the active file since count, unless the saved one has its own.
+        if same_auth "$SAVED" "$VENDOR" && ! same_auth "$live" "$VENDOR"; then src=$live
+        elif ! cmp -s "$live" "$VENDOR"; then keep_copy "$live"; fi
+    elif [ -f "$VENDOR" ] && same_auth "$live" "$VENDOR" && ! grep -qvxFf "$VENDOR" "$live"; then
+        src=$VENDOR   # nothing in it that the vendor's file doesn't have
+    else
+        src=$live
+        echo "Login screen: $ETC has lines that $VENDOR doesn't, so it's treated as your own file."
+        echo "Login screen: if you never edited it, delete it and run install.sh --greeter again."
+    fi
 }
 
 case "${1:-}" in
@@ -52,8 +79,8 @@ esac
 src=$VENDOR
 if [ -f "$ETC" ]; then
     strip "$ETC" > "$live"
-    if [ -f "$BASE" ]; then was=$BASE; else was=$VENDOR; fi
-    if active && [ -f "$was" ] && cmp -s "$live" "$was"; then   # not edited since
+    if active && [ ! -f "$BASE" ]; then old_install
+    elif active && cmp -s "$live" "$BASE"; then   # not edited since
         if [ -f "$SAVED" ]; then src=$SAVED; fi
     else
         src=$live
@@ -61,16 +88,22 @@ if [ -f "$ETC" ]; then
 fi
 
 if [ "$1" = remove ]; then
-    if [ "$src" = "$live" ]; then echo "Login screen: $ETC was edited, so it stays, without the check"; fi
+    if [ "$src" = "$live" ]; then echo "Login screen: $ETC was edited, so it stays, without the check"
+    elif [ "$src" = "$VENDOR" ] && [ ! -f "$VENDOR" ]; then echo "Login screen: $VENDOR is gone, so $ETC stays, without the check"; fi
     put_back
     echo "Greeter PAM override removed"
     exit 0
 fi
 
-[ -f "$VENDOR" ] || { echo "Login screen: $VENDOR not found; nothing changed."; exit 1; }
+unchanged() {
+    echo "Login screen: $1; nothing changed."
+    if active; then echo "Login screen: the password-less login there is still ON, as it was. To take it out: install.sh --no-greeter"; fi
+    exit 1
+}
+[ -f "$VENDOR" ] || unchanged "$VENDOR not found"
 # The check lets you in without running the rules after it. With rules of your
 # own (a second factor, a lockout) that would skip them, so not on those.
-if [ "$src" != "$VENDOR" ] && [ "$(auth_rules "$src")" != "$(auth_rules "$VENDOR")" ]; then
+if [ "$src" != "$VENDOR" ] && ! same_auth "$src" "$VENDOR"; then
     echo "Login screen: your $ETC has its own auth rules, which a password-less login would skip."
     if active; then
         put_back
@@ -90,12 +123,13 @@ awk '
     }
     { print }
 ' "$src" > "$tmp"
-grep -q pam-check.sh "$tmp" || { echo "Login screen: no 'auth include system-login' in $src; nothing changed."; exit 1; }
+grep -q pam-check.sh "$tmp" || unchanged "no 'auth include system-login' in $src"
 chmod 644 "$tmp"
 if [ "$src" = "$live" ]; then   # your own file: what "remove" puts back
     if [ -f "$SAVED" ] && ! cmp -s "$SAVED" "$live"; then keep_copy "$SAVED"; fi
     cp "$live" "$SAVED"
     chmod 644 "$SAVED"
+elif [ "$src" = "$VENDOR" ]; then retire_saved
 fi
 cp "$src" "$BASE"
 chmod 644 "$BASE"

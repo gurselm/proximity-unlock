@@ -57,4 +57,21 @@ for conf, extra in (("conf_classic", {}), ("conf_ble", {"ble_away_seconds": 0}))
     up[0] = False; sess["3"] = True; d = p.Daemon(cfg, now=lambda: clock[0]); unl.clear()
     steps(60); up[0] = True; steps(10)
     check(f"{conf}: started while away, then back -> unlocks", unl == ["3"])
+
+# the wall clock is set (NTP) while the iPhone is still connecting
+run_time = [0.0]
+def clock_jump(conf, at_desk, jump, n):
+    cfg = dict(p.load_config(os.path.join(HERE, conf)), sleep_counts_as_away=False, ble_away_seconds=20)
+    unl.clear(); up[0] = at_desk; sess["3"] = True; clock[0] = 3_100_000.0
+    p.write_atomic(p.LAST_PASSWORD_FILE, f"{int(clock[0]) - 5000}\n")
+    d = p.Daemon(cfg, now=lambda: clock[0], elapsed=lambda: run_time[0])
+    def steps(n):
+        for _ in range(n): d.step(); clock[0] += 2; run_time[0] += 2
+    steps(2); clock[0] += jump; steps(n)
+    return d, steps
+for conf in ("conf_classic", "conf_ble"):
+    d, steps = clock_jump(conf, True, 900, 20)
+    check(f"{conf}: clock set forward while connecting at the desk -> no unlock", d.present and not unl)
+    d, steps = clock_jump(conf, False, -3600, 60); up[0] = True; steps(12)
+    check(f"{conf}: clock set back while really away -> still unlocks on return", unl == ["3"])
 sys.exit(0 if all(ok) else 1)

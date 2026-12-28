@@ -723,9 +723,12 @@ def notify(cfg, title, body):
 class Daemon:
     background_link = True  # tests turn this off to drive the link synchronously
 
-    def __init__(self, cfg, now=time.time):
+    def __init__(self, cfg, now=time.time, elapsed=None):
         self.cfg = cfg
         self.now = now
+        # For durations: the wall clock can jump when it gets set after a start
+        # or resume. Tests that bring their own clock use it for both.
+        self.elapsed = elapsed or (mono if now is time.time else now)
         link = SecureLink(cfg["device"], cfg["psm"], SEC_LEVELS[cfg["security"]])
         self.link = BackgroundLink(link) if self.background_link else link
         self.link_keeper = None
@@ -790,8 +793,8 @@ class Daemon:
                 return self.sample_watch_only()
         if not phone_ok and not self.link_seen:
             if self.link_wait is None:
-                self.link_wait = self.now()
-            if self.now() - self.link_wait < LINK_GRACE:
+                self.link_wait = self.elapsed()
+            if self.elapsed() - self.link_wait < LINK_GRACE:
                 # Still connecting: not near, but no sign of being away either.
                 self.readings_note.append(f"secure link to iPhone: connecting ({self.link.last_error})")
                 self.rssi.clear()
@@ -952,7 +955,11 @@ class Daemon:
         give the iPhone's link time to come up before its absence means away."""
         self.near_run, self.far_run, self.far_since = 0, 0, None
         self.link_seen, self.link_wait = False, None
+        self.prev_far = False
         self.rssi.clear()
+        for source in (self.ble, self.watch, self.watch_link):
+            if hasattr(source, "clear"):
+                source.clear()  # old readings would look like a long silence
 
     def update_presence(self, near, far, now):
         """Hysteresis. Near needs near_samples in a row. Away needs "far"
@@ -1075,9 +1082,6 @@ class Daemon:
         if gap < 0.5:
             return
         log(f"resumed after {gap:.0f}s asleep")
-        for source in (self.ble, self.watch, self.watch_link):
-            if hasattr(source, "clear"):
-                source.clear()  # only readings from after the resume count
         self.resumed_at, self.blocker_logged = mono(), None
         self.steps = 0  # re-check LE discovery in this step
         self.forget_link()
@@ -1091,7 +1095,7 @@ class Daemon:
             self.near_run, self.far_since = 0, None
 
     def step(self):
-        now = self.now()
+        now, elapsed = self.now(), self.elapsed()
         self.check_resume()
         # Re-check LE discovery every 10 steps, and every step while it's failing
         # (e.g. the adapter is still coming back after a resume or driver reload).
@@ -1114,14 +1118,14 @@ class Daemon:
             return
         near, rssi, far = self.sample()
         self.prev_far = far
-        edge = self.update_presence(near, far, now)
+        edge = self.update_presence(near, far, elapsed)
         self.log_blocker()
         if self.watch and not self.present and self.cfg["trace"]:
             self.trace_away()
         if self.ble:
             write_atomic(READINGS_FILE, "".join(f"{line}\n" for line in self.readings_note)
                          + f"presence: {'near' if self.present else 'away'}"
-                         + (f", leaving for {now - self.far_since:.0f}s ({self.far_why})"
+                         + (f", leaving for {elapsed - self.far_since:.0f}s ({self.far_why})"
                             if self.present and self.far_since is not None else "") + "\n")
         ok, reason = password_policy(self.cfg, now)
         # `present` is kept through short gaps so the desktop doesn't flap. The

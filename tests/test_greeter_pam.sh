@@ -47,6 +47,42 @@ mv "$T/etc" "$T/etc.pre-proximity"
 sed '/^auth .*system-login/i # proximity-unlock: password-less login\nauth        requisite   pam_nologin.so\nauth        [success=done default=ignore]  pam_exec.so quiet /usr/local/lib/proximity-unlock/pam-check.sh' "$T/vendor" > "$T/etc"
 run update; [ $? -ne 0 ] && cmp -s "$T/etc" "$T/mine" && grep -q "has been removed" "$T/out"
 check "old install over own auth rules: the user's file is back" $?
+OWN='auth required pam_u2f.so'
+old_install() {   # $1: a rule in the user's saved file, or nothing
+    reset; cp "$T/vendor.orig" "$T/vendor"
+    if [ -n "$1" ]; then { cat "$T/vendor"; echo "$1"; } > "$T/etc.pre-proximity"; cp "$T/etc.pre-proximity" "$T/mine"; fi
+    sed '/^auth .*system-login/i # proximity-unlock: password-less login\nauth        requisite   pam_nologin.so\nauth        [success=done default=ignore]  pam_exec.so quiet /usr/local/lib/proximity-unlock/pam-check.sh' "$T/vendor" > "$T/etc"
+}
+for how in vendor live auth; do for cmd in update remove; do
+    old_install "$OWN"
+    case $how in
+        vendor) echo '-session optional pam_new.so' >> "$T/vendor" ;;
+        live) echo 'session optional pam_mine.so' >> "$T/etc" ;;
+        auth) echo 'auth optional pam_new.so' >> "$T/vendor" ;;
+    esac
+    run $cmd; cmp -s "$T/etc" "$T/mine"; check "old install over own second factor, changed since ($how): $cmd restores it" $?
+done; done
+old_install 'session optional pam_first.so'; echo "$OWN" >> "$T/etc"; run update
+grep -q pam_u2f.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"; check "old install, second factor added to the active file: it stays, the check goes" $?
+old_install ''; echo "$OWN" >> "$T/etc"; run update
+grep -q pam_u2f.so "$T/etc" && ! grep -q pam-check.sh "$T/etc"; check "same without a saved file" $?
+old_install ''; echo '-session optional pam_new.so' >> "$T/vendor"; run update; grep -q pam_new.so "$T/etc" && grep -q pam-check.sh "$T/etc"
+check "old install: a changed vendor file is picked up" $?
+echo '-session optional pam_new2.so' >> "$T/vendor"; run update; grep -q pam_new2.so "$T/etc"; check "...and the next change too" $?
+run remove; [ -z "$(find "$T" -name 'etc*')" ]; check "...and remove leaves nothing behind" $?
+old_install ''; echo 'session optional pam_mine.so' >> "$T/etc"; run update; grep -q pam_mine.so "$T/etc" && grep -q "treated as your own" "$T/out"
+check "old install, unknown line in the active file: kept, and said so" $?
+cp "$T/vendor.orig" "$T/vendor"
+
+reset; run add; mv "$T/vendor" "$T/v"; run remove; [ -f "$T/etc" ] && ! grep -q pam-check.sh "$T/etc" && grep -q system-login "$T/etc"
+check "vendor file gone: remove never leaves you without a PAM file" $?
+mv "$T/v" "$T/vendor"
+reset; { cat "$T/vendor"; echo 'session required pam_old.so'; } > "$T/etc"; run add; rm "$T/etc"; run add; run update; ! grep -q pam_old.so "$T/etc" && grep -q pam_old.so "$T"/etc.before-proximity-*
+check "a file you deleted doesn't come back with an update" $?
+reset; run add; sed -i 's/include     system-login/substack system-login/' "$T/vendor"; run update; [ $? -ne 0 ] && grep -q "still ON" "$T/out"
+check "not refreshed but still active: says so" $?
+cp "$T/vendor.orig" "$T/vendor"
+reset; { cat "$T/vendor"; echo "$OWN"; } > "$T/etc"
 echo '# see proximity-login' >> "$T/etc"; cp "$T/etc" "$T/mine"
 run remove; cmp -s "$T/etc" "$T/mine"; check "remove leaves a file without our check alone" $?
 reset; printf 'auth required pam_unix.so\n' > "$T/vendor"; run add; [ $? -ne 0 ] && [ ! -e "$T/etc" ]

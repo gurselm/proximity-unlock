@@ -85,6 +85,28 @@ def ctrl_c(a, n): raise KeyboardInterrupt
 objects.clear(); script[:] = [visit]
 check("Ctrl-C at the question also removes it", pair(True, ctrl_c) is None and removed == ["/n"] and not objects)
 
+
+addr = {"/n": "AA:AA:AA:AA:AA:03", "/w": "AA:AA:AA:AA:AA:04"}
+Iface.GetAll = lambda self, i: {"Address": addr[self.obj], "Paired": False}
+def visits(path, name):
+    hook["f"]("org.bluez.Device1", {"Connected": True}, [], path=path); objects[path] = dev(addr[path], name)
+objects.clear(); script[:] = [lambda: (visits("/w", "Saat"), visits("/n", "Neighbour"))]
+check("two devices pair at once: only the confirmed one stays",
+      pair(True, answers(Saat=True, Neighbour=False)) == addr["/w"] and removed == ["/n"] and list(objects) == ["/w"])
+def leave(how):
+    def f(): visits("/n", "Neighbour"); how()
+    return f
+objects.clear(); script[:] = [leave(lambda: (_ for _ in ()).throw(KeyboardInterrupt()))]
+check("Ctrl-C before the question: a device that just paired is removed", pair(True, answers()) is None and not objects)
+import signal
+for name in ("SIGTERM", "SIGHUP"):
+    sig = getattr(signal, name); before = signal.getsignal(sig)
+    objects.clear(); script[:] = [leave(lambda: os.kill(os.getpid(), sig))]
+    check(f"{name} while waiting: removed too", pair(True, answers()) is None and not objects)
+    def closed(a, n): os.kill(os.getpid(), sig); return True
+    objects.clear(); script[:] = [visit]
+    check(f"{name} at the question: removed too", pair(True, closed) is None and not objects and signal.getsignal(sig) == before)
+
 objects.clear(); path = h.ADAPTER + "/dev_" + PHONE.replace(":", "_"); objects[path] = phone
 script[:] = [lambda: phone.__setitem__("org.bluez.Bearer.LE1", {})]
 check("iPhone: success is seen", pair(False, mac=PHONE) == PHONE)

@@ -19,6 +19,7 @@ The iPhone's address comes from the config, or is the only paired phone.
 """
 
 import re
+import signal
 import sys
 
 import dbus
@@ -244,7 +245,7 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
     was_pairable = bool(props.Get("org.bluez.Adapter1", "Pairable"))
     props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
 
-    state = {"t": 0, "result": None, "new": None, "failed": False}
+    state = {"t": 0, "result": None, "new": None, "failed": False, "asking": False}
     app, adv = Application(bus, watch), Advertisement(bus, watch)
     before = bonded_le_devices(bus)
     gatt = dbus.Interface(adapter, "org.bluez.GattManager1")
@@ -266,6 +267,13 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
     advm.RegisterAdvertisement(ADV, {}, reply_handler=lambda: print(
         f"Advertising as a {'heart-rate strap' if watch else 'keyboard'}.\n" + howto),
         error_handler=fail)
+
+    def stop(*_):  # ended or terminal closed: clean up, like Ctrl-C
+        state["failed"] = True
+        loop.quit()
+        if state["asking"]:
+            raise KeyboardInterrupt
+    old_handlers = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGHUP)}
 
     asked = set()
     agentm = agent = None
@@ -343,17 +351,30 @@ def pair(mac=None, watch=False, timeout=180, confirm=confirm_watch):
             a, (path, name) = state["new"]
             yes = False
             try:
+                state["asking"] = True
                 yes = confirm(a, name)
             finally:
+                state["asking"] = False
                 if not yes:  # refused, or Ctrl-C at the question
                     refuse(a, path, name)
             if yes:
                 print(f"Done: {name or 'device'} bonded over LE as {a}.")
                 state["result"] = a
+                asked.discard(path)
                 break
             print("Still waiting for your watch...")
     except KeyboardInterrupt:
         pass
+    # Whatever else we asked to pair and nobody confirmed, finished or not.
+    for path in list(asked):
+        asked.discard(path)
+        try:
+            dbus.Interface(adapter, "org.bluez.Adapter1").RemoveDevice(path)
+            print(f"Removed {str(path)[-17:].replace('_', ':')}, which was not confirmed.")
+        except dbus.exceptions.DBusException:
+            pass  # already gone
+    for s, handler in old_handlers.items():
+        signal.signal(s, handler)
     for f in (lambda: props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(was_pairable)),
               lambda: advm.UnregisterAdvertisement(ADV), lambda: gatt.UnregisterApplication(APP),
               lambda: agentm and agentm.UnregisterAgent(AGENT)):
@@ -399,7 +420,7 @@ if __name__ == "__main__":
     try:
         main()
     except dbus.exceptions.DBusException as e:
-        if not str(e.get_dbus_name()).endswith((".ServiceUnknown", ".UnknownObject")):
+        if not str(e.get_dbus_name()).endswith((".ServiceUnknown", ".UnknownObject", ".NoSuchUnit")):
             raise
         sys.exit(f"Bluetooth isn't available: {e.get_dbus_message()}\n"
                  "Check that there's an adapter, and that the service runs: sudo systemctl enable --now bluetooth")
