@@ -221,7 +221,8 @@ class BackgroundLink:
         self.up = False
         self.kick.set()
 
-    def wake(self):  # e.g. after resume: try again right away
+    def wake(self):  # e.g. after resume: check again right away
+        self.up = False  # not up until checked again
         self.kick.set()
 
     def _run(self):
@@ -339,9 +340,11 @@ class BleRssi:
             return False
 
     def clear(self):
-        """Forget all readings; silence is counted from now."""
+        """Forget all readings and the watch's lock flag; silence is counted
+        from now."""
         with self.lock:
             self.readings.clear()
+            self.apple = None
         self.started = mono()
 
     def add(self, rssi, now):

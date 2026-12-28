@@ -89,7 +89,8 @@ from that connection's signal. It's weaker than the default:
   open the lid with your devices near and it unlocks, based only on readings from after
   the resume. So if someone else opens the lid while you're right next to the computer,
   it unlocks too. On resume it restarts scanning and reconnects right away. Reading ages use a clock that keeps counting
-  during sleep, so readings from before a suspend never look fresh.
+  during sleep, so readings from before a suspend never look fresh,
+  and the watch's lock flag must be received again too.
 - **Connections are retried in the background** (the iPhone's secure link and the
   watch's LE link), so a slow connect attempt while a device is out of range never
   delays the next check.

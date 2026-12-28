@@ -40,4 +40,18 @@ check("no apple data -> unknown", w.unlocked(300) == (None, None))
 w.handle(event(0x98), now); check("flags 0x98 -> unlocked", w.unlocked(300, now)[0] is True)
 w.handle(event(0x18), now); check("flags 0x18 -> locked", w.unlocked(300, now)[0] is False)
 check("flag older than max age -> unknown", w.unlocked(300, now + 400)[0] is None)
+# a resume forgets the lock flag too: only a flag from after it counts
+b = NoThread(mac); now = p.mono(); b.handle(ev, now)
+check("flag before the sleep: unlocked", b.unlocked(300, now + 1)[0] is True)
+b.clear()
+check("after clear() (resume) -> lock state unknown", b.unlocked(300, now + 1)[0] is None)
+b.handle(ev, now + 2)
+check("new advertisement -> known again", b.unlocked(300, now + 3)[0] is True)
+class Slow:
+    sock, last_error = None, None
+    def ensure(self): time.sleep(0.4); return True
+bl = p.BackgroundLink(Slow(), retry=0.1); time.sleep(0.6)
+was = bl.up; bl.wake()
+check("resume: the iPhone link must be checked again before it counts", was and bl.ensure() is False)
+time.sleep(0.9); check("...and counts once it was", bl.ensure() is True)
 sys.exit(0 if all(ok) else 1)
