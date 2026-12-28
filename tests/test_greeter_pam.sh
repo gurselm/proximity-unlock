@@ -18,7 +18,10 @@ check "add: check comes before the password rules" $?
 cp "$T/etc" "$T/first"; run add; run update; cmp -s "$T/etc" "$T/first"; check "adding again changes nothing" $?
 echo 'session optional pam_new.so' >> "$T/vendor"; run update; grep -q pam_new.so "$T/etc"
 check "update picks up a changed vendor file" $?
-cp "$T/vendor.orig" "$T/vendor"
+cp "$T/vendor.orig" "$T/vendor"; run update
+echo '# my later edit' >> "$T/etc"; cp "$T/etc" "$T/edited"; run update
+cmp -s "$T/edited" "$T/etc.before-proximity-update" && grep -q "is kept as" "$T/out"
+check "edits made after installing are kept in a copy" $?
 run remove; [ ! -e "$T/etc" ]; check "remove: vendor file applies again" $?
 
 # the user's own file, same auth rules, one session rule of their own

@@ -53,6 +53,11 @@ awk '
 ' "$base" > "$tmp"
 grep -q pam-check.sh "$tmp" || { echo "Login screen: no 'auth include system-login' in $base; nothing changed."; exit 1; }
 chmod 644 "$tmp"
-if [ "$base" = "$ETC" ]; then cp -p "$ETC" "$SAVED"; fi
+if [ "$base" = "$ETC" ]; then cp -p "$ETC" "$SAVED"
+elif [ -f "$ETC" ] && ! cmp -s "$ETC" "$tmp"; then
+    # Changed since we wrote it: a vendor update, or edits of yours. Keep a copy.
+    cp -p "$ETC" "$ETC.before-proximity-update"
+    echo "Login screen: the previous $ETC is kept as $ETC.before-proximity-update"
+fi
 mv "$tmp" "$ETC"
 echo "Greeter PAM override written to $ETC"
