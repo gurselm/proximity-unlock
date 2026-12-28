@@ -50,7 +50,10 @@ if [ -n "$HOME_DIR" ] && [ -e "$HOME_DIR/.config/$OLD/disabled" ]; then
 fi
 rm -rf /usr/local/lib/$OLD /usr/local/bin/$OLD /run/$OLD
 
-bluetoothctl info "$MAC" | grep -q 'Paired: yes' || echo "WARNING: $MAC is not paired yet (bluetoothctl pair $MAC)"
+# Without the Bluetooth service, bluetoothctl waits for it forever.
+bt_info() { timeout 5 bluetoothctl info "$1" </dev/null 2>/dev/null; }
+systemctl is-active --quiet bluetooth || echo "WARNING: the Bluetooth service isn't running (sudo systemctl enable --now bluetooth)"
+bt_info "$MAC" | grep -q 'Paired: yes' || echo "WARNING: $MAC is not paired yet (bluetoothctl pair $MAC)"
 
 install -Dm755 proximityd.py /usr/local/lib/proximity-unlock/proximityd.py
 install -Dm755 pam-check.sh  /usr/local/lib/proximity-unlock/pam-check.sh
@@ -76,7 +79,7 @@ if [ -n "$WATCH" ]; then
     else
         printf '\n# Apple Watch as a second distance source (identity still from the iPhone)\nwatch_device = %s\n' "$WATCH" >> /etc/proximity-unlock.conf
     fi
-    bluetoothctl info "$WATCH" | grep -q 'Bonded: yes' || echo "WARNING: watch $WATCH has no bond yet (python3 le-pair-helper.py --watch)"
+    bt_info "$WATCH" | grep -q 'Bonded: yes' || echo "WARNING: watch $WATCH has no bond yet (python3 le-pair-helper.py --watch)"
 fi
 install -Dm644 proximity-unlock.service /etc/systemd/system/proximity-unlock.service
 systemctl daemon-reload

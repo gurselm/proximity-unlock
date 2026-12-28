@@ -396,4 +396,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except dbus.exceptions.DBusException as e:
+        if not str(e.get_dbus_name()).endswith((".ServiceUnknown", ".UnknownObject")):
+            raise
+        sys.exit(f"Bluetooth isn't available: {e.get_dbus_message()}\n"
+                 "Check that there's an adapter, and that the service runs: sudo systemctl enable --now bluetooth")

@@ -137,6 +137,8 @@ needs the password. Kill switches turn it off instantly.
 
 ### Manual install
 
+The Bluetooth service must be running: `sudo systemctl enable --now bluetooth`.
+
 1. **Pair the iPhone** over classic Bluetooth (system popups or `bluetoothctl`) and
    trust it. If the two sides get out of step ("Invalid exchange", "authentication
    failure"), forget the pairing on both, then pair again.
