@@ -230,7 +230,12 @@ password:
 - **`/etc/pam.d/plasmalogin`** (only with `--greeter`) is a copy of the vendor file, or of
   your own file there, with one check added. If your file has its own auth rules, it's
   left alone, because the check would skip them; if the check was already there, it's
-  taken out. Uninstalling puts your file back, with any later edits.
+  taken out. The same goes for a second factor (`pam_u2f`, `pam_oath` and the like) in
+  the shared `system-login` or `system-auth`. **Any other extra rule in those two is
+  skipped** by a password-less login. Uninstalling puts your file back, with any later
+  edits. (Installs from before December 2026: if you had your own file, that one comes
+  back, and the edited one stays beside it as `plasmalogin.before-proximity-1`. If you
+  added login rules since, it's the other way round.)
   Re-run `install.sh` after plasma-login-manager updates.
 - **Without full-disk encryption**, someone with physical access can edit these files.
 

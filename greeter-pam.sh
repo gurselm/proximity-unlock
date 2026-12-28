@@ -14,7 +14,8 @@ SAVED=$ETC.pre-proximity
 BASE=$ETC.proximity-base
 live=$ETC.proximity-live
 tmp=$ETC.proximity-new
-trap 'rm -f "$live" "$tmp"' EXIT
+part=$ETC.proximity-part
+trap 'rm -f "$live" "$tmp" "$part"' EXIT
 
 active() { [ -f "$ETC" ] && grep -qE '^[^#]*pam_exec.*proximity-(unlock|login)/pam-check\.sh' "$ETC"; }
 # The file without the lines this script adds.
@@ -27,11 +28,29 @@ strip() {
     ' "$1"
 }
 auth_rules() { sed -e 's/#.*//' "$1" | awk 'tolower($1) ~ /^-?(auth|@include)$/ { $1 = $1; print }'; }
+# Second factors that everything using the shared rules asks for. The check
+# would skip those too.
+shared_factor() {
+    for f in system-login system-auth; do
+        for d in "$(dirname "$ETC")" "$(dirname "$VENDOR")"; do
+            if [ -f "$d/$f" ]; then
+                if grep -qiE '^[[:blank:]]*-?auth[[:blank:]]+(required|requisite|\[[^]]*\])[[:blank:]]+[^#]*pam_(u2f|google_authenticator|oath|yubico|duo)\.so' "$d/$f"; then
+                    echo "$d/$f"
+                    return
+                fi
+                break   # /etc overrides the vendor's
+            fi
+        done
+    done
+}
+# Never leaves half a file, e.g. on a full disk.
+put() { cp "$1" "$part"; chmod 644 "$part"; mv "$part" "$2"; }
 # Copies to a name that's still free, so no earlier copy is lost.
 keep_copy() {
     n=1
     while [ -e "$ETC.before-proximity-$n" ]; do n=$((n + 1)); done
-    cp -p "$1" "$ETC.before-proximity-$n"
+    cp -p "$1" "$part"
+    mv "$part" "$ETC.before-proximity-$n"
     from=$1; if [ "$from" = "$live" ]; then from=$ETC; fi
     echo "Login screen: a copy of $from is kept as $ETC.before-proximity-$n"
 }
@@ -47,7 +66,7 @@ put_back() {
     if [ "$src" = "$SAVED" ]; then mv "$SAVED" "$ETC"
     elif [ "$src" = "$VENDOR" ] && [ -f "$VENDOR" ]; then rm -f "$ETC"
     else   # also when the vendor's file is gone: without any file nobody can log in
-        retire_saved
+        if [ -z "$refuse" ]; then retire_saved; fi   # else it stays, so "add" goes on refusing
         chmod 644 "$live"; mv "$live" "$ETC"
     fi
     rm -f "$BASE"
@@ -58,31 +77,43 @@ has_own_lines() {
     f=$1; shift
     cat "$@" | grep -qvxFf /dev/stdin "$f"
 }
+login_rules() { sed -e 's/#.*//' "$1" | awk 'tolower($1) ~ /^-?(auth|account|@include)$/ { $1 = $1; print }'; }
+# The same for rules on who may log in and how.
+has_own_login() {
+    f=$1; shift
+    for o in "$@"; do login_rules "$o"; done > "$tmp"
+    login_rules "$f" | grep -qvxFf "$tmp"
+}
 # Installers before X.proximity-base always put the check on the vendor's file
 # of that day, whatever yours was. Sets $src for such an install, and $lost if
 # the active file isn't used and may have edits of yours.
+# What's active now is never weakened: login rules only the active file has
+# win. With rules only in the other one too, the check goes ($refuse).
 old_install() {
-    if [ -f "$SAVED" ] && [ ! -f "$VENDOR" ]; then
-        src=$SAVED   # unless the active file has all its login rules and more
-        auth_rules "$live" > "$tmp"
-        if ! same_auth "$live" "$SAVED" && ! auth_rules "$SAVED" | grep -qvxFf "$tmp"; then src=$live; fi
+    also=; if [ -f "$VENDOR" ]; then also=$VENDOR; fi
+    if [ -f "$SAVED" ] && [ -z "$(auth_rules "$SAVED")" ]; then
+        src=$live
+        echo "Login screen: $SAVED has no auth rules (cut off?), so it's not used."
     elif [ -f "$SAVED" ]; then
         src=$SAVED
-        # Edits to the active file since count, unless the saved one has its own
-        # login rules. "remove" gives you the saved one back, as you'd expect,
-        # unless you added login rules since.
-        if same_auth "$SAVED" "$VENDOR" && { ! same_auth "$live" "$VENDOR" ||
-                { [ "$1" != remove ] && has_own_lines "$live" "$VENDOR" "$SAVED"; }; }; then
+        if has_own_login "$live" "$SAVED" $also; then
             src=$live
+            if has_own_login "$SAVED" "$live" $also; then refuse=yes; fi
+        elif [ "$1" != remove ] && [ -n "$also" ] && same_auth "$SAVED" "$VENDOR" && has_own_lines "$live" "$VENDOR" "$SAVED"; then
+            src=$live
+        fi
+        if [ "$src" = "$live" ]; then
             echo "Login screen: $ETC has lines of its own, so it's used, not your earlier $SAVED."
             echo "Login screen: rules that are only in that earlier file are NOT active."
         fi
-    elif [ -f "$VENDOR" ] && same_auth "$live" "$VENDOR" && ! has_own_lines "$live" "$VENDOR"; then
+    elif [ -n "$also" ] && same_auth "$live" "$VENDOR" && ! has_own_lines "$live" "$VENDOR"; then
         src=$VENDOR
     else
         src=$live
-        echo "Login screen: $ETC has lines that $VENDOR doesn't, so it's treated as your own file."
-        echo "Login screen: if you never edited it, delete it and run install.sh --greeter again."
+        if [ -n "$also" ] && [ "$1" != remove ]; then
+            echo "Login screen: $ETC has lines that $VENDOR doesn't, so it's treated as your own file."
+            echo "Login screen: if you never edited it, delete it and run install.sh --greeter again."
+        fi
     fi
     if [ "$src" != "$live" ] && ! cmp -s "$live" "$src" && ! cmp -s "$live" "$VENDOR"; then lost=yes; fi
 }
@@ -100,7 +131,7 @@ update|remove) active || exit 0 ;;
 esac
 
 # What the check belongs on: the vendor's file or your own.
-src=$VENDOR; lost=
+src=$VENDOR; lost=; refuse=
 if [ -f "$ETC" ]; then
     strip "$ETC" > "$live"
     if active && [ ! -f "$BASE" ]; then old_install "$1"
@@ -136,11 +167,18 @@ if [ ! -f "$VENDOR" ]; then
 fi
 # The check lets you in without running the rules after it. With rules of your
 # own (a second factor, a lockout) that would skip them, so not on those.
-if [ "$src" != "$VENDOR" ] && ! same_auth "$src" "$VENDOR"; then
-    echo "Login screen: your $ETC has its own auth rules, which a password-less login would skip."
+# A file of yours that an old install replaced, with auth rules that aren't active.
+if ! active && [ -f "$SAVED" ] && ! same_auth "$SAVED" "$VENDOR"; then refuse=yes; fi
+why=; factor=$(shared_factor)
+if [ -n "$factor" ]; then why="$factor asks for a second factor"
+elif [ -n "$refuse" ]; then why="$SAVED, your earlier file, has login rules of its own (delete it if you don't need them)"
+elif [ "$src" != "$VENDOR" ] && ! same_auth "$src" "$VENDOR"; then why="your $ETC has its own auth rules"; fi
+if [ -n "$why" ]; then
+    echo "Login screen: $why."
+    echo "Login screen: a password-less login would skip that."
     if active; then
         put_back
-        echo "Login screen: the check was active there and has been removed; your rules apply again."
+        echo "Login screen: the check was active there and has been removed. The password is asked for again."
     else
         echo "Login screen: not changing it. The lock-screen part works without this."
     fi
@@ -162,11 +200,9 @@ chmod 644 "$tmp"
 keep_lost
 if [ "$src" = "$live" ]; then   # your own file: what "remove" puts back
     if [ -f "$SAVED" ] && ! cmp -s "$SAVED" "$live"; then keep_copy "$SAVED"; fi
-    cp "$live" "$SAVED"
-    chmod 644 "$SAVED"
+    put "$live" "$SAVED"   # before $BASE: without it this file would pass for the vendor's
 elif [ "$src" = "$VENDOR" ]; then retire_saved
 fi
-cp "$src" "$BASE"
-chmod 644 "$BASE"
+put "$src" "$BASE"
 mv "$tmp" "$ETC"
 echo "Greeter PAM override written to $ETC"

@@ -107,6 +107,37 @@ for gone in no yes; do   # your file was written by hand, the vendor's changed a
     run remove; cmp -s "$T/etc" "$T/mine"; check "old install: remove brings your own file back (vendor file gone: $gone)" $?
 done
 cp "$T/vendor.orig" "$T/vendor"
+# login rules added to the active file of an old install are never dropped
+for rule in "$OWN" 'account required pam_access.so'; do for saved in 'session optional pam_first.so' 'auth optional pam_faildelay.so' 'auth required pam_oath.so'; do
+for cmd in add update remove; do for gone in no yes; do
+    old_install "$saved"; echo "$rule" >> "$T/etc"; if [ $gone = yes ]; then rm "$T/vendor"; fi
+    run $cmd; ok=1; grep -qF "$rule" "$T/etc" && grep -q "NOT active" "$T/out" && grep -qF "$saved" "$T"/etc.*pro* "$T/etc" && ok=0
+    case "$cmd$rule$saved" in *u2f*|*oath*|remove*) if grep -q pam-check.sh "$T/etc"; then ok=1; fi ;; esac
+    check "old install, '$rule' added, '$saved' saved, vendor gone: $gone: $cmd keeps it" $ok
+done; done; done; done
+old_install "$OWN"; echo 'account required pam_access.so' >> "$T/etc"; run update; run add; [ $? -ne 0 ] && ! grep -q pam-check.sh "$T/etc"
+check "second factor only in the saved file: adding again is refused too" $?
+rm "$T/etc.pre-proximity"; run add; grep -q pam-check.sh "$T/etc"; check "...until you delete that file" $?
+old_install ''; rm "$T/vendor"; run update; ! grep -q "delete it" "$T/out" && [ -f "$T/etc" ]; check "vendor file gone: no advice to delete the only file" $?
+old_install 'session optional pam_first.so'; printf '#%%PAM-1.0\n# cut' > "$T/etc.pre-proximity"; run remove; grep -q system-login "$T/etc" && ! grep -q pam-check.sh "$T/etc"
+check "saved file cut off: never put in place" $?
+# the disk fills up while writing any one file: running again must end well
+mkdir "$T/bin"
+printf '#!/bin/sh\nfor to; do :; done\nif [ "$(cat "%s/left")" = 0 ]; then echo x > "%s/left"; head -c 40 "$1" > "$to"; exit 1; fi\nl=$(cat "%s/left"); [ "$l" = x ] || echo $((l-1)) > "%s/left"\nexec %s "$@"\n' "$T" "$T" "$T" "$T" "$(command -v cp)" > "$T/bin/cp"
+chmod +x "$T/bin/cp"; bad=0; hit=0
+for n in 0 1 2; do for cmd in update remove; do
+    old_install ''; echo 'session optional pam_mine.so' >> "$T/etc"
+    echo $n > "$T/left"; PATH=$T/bin:$PATH run update; if [ "$(cat "$T/left")" = x ]; then hit=$((hit+1)); fi
+    run $cmd; grep -q 'auth.*system-login' "$T/etc" && grep -q pam_mine.so "$T/etc" || bad=1
+done; done
+[ $bad = 0 ] && [ $hit -ge 4 ]; check "disk full while writing: no cut-off file ever gets active" $?
+cp "$T/vendor.orig" "$T/vendor"
+for f in system-login system-auth; do
+    reset; run add; echo 'auth required pam_u2f.so cue' > "$T/$f"; run update; [ $? -ne 0 ] && [ ! -e "$T/etc" ]; r=$?
+    run add; [ $? -ne 0 ] && [ ! -e "$T/etc" ] && [ $r = 0 ]; check "second factor in $f: refused, and an active check is taken out" $?
+    printf '#auth required pam_u2f.so\nauth sufficient pam_u2f.so\nauth required pam_unix.so\n' > "$T/$f"; run add; check "...but not for one that's off or optional" $?
+    rm "$T/$f"
+done
 reset; { cat "$T/vendor"; echo 'session required pam_old.so'; } > "$T/etc"; run add; rm "$T/etc"; run add; run update; ! grep -q pam_old.so "$T/etc" && grep -q pam_old.so "$T"/etc.before-proximity-*
 check "a file you deleted doesn't come back with an update" $?
 reset; run add; sed -i 's/include     system-login/substack system-login/' "$T/vendor"; run update; [ $? -ne 0 ] && grep -q "still ON" "$T/out"
