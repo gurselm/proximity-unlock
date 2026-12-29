@@ -205,4 +205,20 @@ check("flapping link while leaving still counts as away", not d.present)
 d = p.Daemon(cfg, now=lambda: clock[0]); link[0] = True
 go(6, None, adv=-40)
 check("watch_identity off -> watch alone never counts", not d.present and d.watch_link is None)
+
+# first strong advertisement after an absence wakes the reconnector
+from types import SimpleNamespace as NS
+def hurry(present=False, rssi=-51, age=1, link_age=None, hurried=None):
+    h, woke, t = p.Daemon.__new__(p.Daemon), [], p.mono()
+    h.present, h.cfg = present, {"watch_rssi_threshold": -52, "watch_away_threshold": -58}
+    h.hurried_at = None if hurried is None else t - hurried
+    h.link_keeper = NS(wake=lambda: woke.append(1))
+    h.watch = NS(last=lambda: None if rssi is None else (t - age, rssi),
+                 link_last=None if link_age is None else t - link_age)
+    h.hurry_watch_link(); h.hurry_watch_link()
+    return len(woke)
+check("strong advertisement while away -> reconnects now, once", hurry(link_age=4261) == 1)
+check("...again after 30 s", hurry(hurried=31) == 1 and hurry(hurried=10) == 0)
+check("no hurry when present, link up, weak, old or never heard",
+      not any([hurry(present=True), hurry(link_age=1), hurry(rssi=-54), hurry(age=9), hurry(rssi=None)]))
 sys.exit(0 if all(ok) else 1)

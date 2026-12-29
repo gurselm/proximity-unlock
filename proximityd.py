@@ -117,6 +117,7 @@ def read_config(path):
         "watch_require_unlocked": c.getboolean("watch_require_unlocked", True),
         "watch_flag_max_age": c.getfloat("watch_flag_max_age", 300),
         "watch_identity": c.getboolean("watch_identity", False),
+        "unlock_after_idle": c.getboolean("unlock_after_idle", False),
         "trace": c.getboolean("trace", False),
         "rssi_threshold": c.getint("rssi_threshold", 0),
         "window": c.getint("window", 3),
@@ -134,6 +135,8 @@ def read_config(path):
         sys.exit(f"invalid watch_device MAC in {path}: {cfg['watch_device']!r}")
     if cfg["watch_identity"] and not cfg["watch_device"]:
         sys.exit("watch_identity needs watch_device")
+    if cfg["unlock_after_idle"] and not cfg["watch_device"]:
+        sys.exit("unlock_after_idle needs watch_device")
     if cfg["watch_device"] and cfg["distance"] != "ble":
         sys.exit("watch_device needs distance = ble")
     if not MAC_RE.match(cfg["device"]):
@@ -793,7 +796,77 @@ def lock_screen_text(cfg, text):
              "showText", "ss", "network-bluetooth-inactive", text], timeout=4)
 
 
+class InputTimes:
+    """When a key, button or the lid was last used: only the times. Which key
+    it was is never looked at, kept or logged. Reads what the kernel buffered
+    whenever poll() is called, so typing doesn't wake the daemon."""
+    EVENT = struct.Struct("llHHi")  # struct input_event: time, type, code, value
+    EV_KEY, EV_SW, SW_LID = 1, 5, 0
+    SET_CLOCK = 0x400445A0  # EVIOCSCLOCKID
+
+    def __init__(self, folder="/dev/input"):
+        self.folder, self.fds, self.skip = folder, {}, set()
+        self.last_input = None  # mono() time of anything at all, movement too
+        self.last_press = None  # mono() time of a key press, click or touch
+        self.blind = mono()  # nothing is known from before this
+        self.poll()
+
+    @staticmethod
+    def wanted(name):
+        """Has keys or buttons, or is the lid. (Not audio jacks, the speaker, ...)"""
+        def bits(kind):
+            with open(f"/sys/class/input/{name}/device/capabilities/{kind}") as f:
+                return int(f.read().split()[-1], 16)
+        return bool(bits("ev") & 1 << InputTimes.EV_KEY or bits("sw") & 1 << InputTimes.SW_LID)
+
+    def rescan(self):
+        names = {n for n in os.listdir(self.folder) if n.startswith("event")}
+        self.skip &= names
+        for name in names - set(self.fds) - self.skip:
+            if not self.wanted(name):
+                self.skip.add(name)
+                continue
+            self.blind = mono()
+            fd = os.open(os.path.join(self.folder, name), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                fcntl.ioctl(fd, self.SET_CLOCK, struct.pack("i", time.CLOCK_BOOTTIME))
+            except OSError:
+                os.close(fd)
+                raise
+            self.fds[name] = fd
+
+    def poll(self):
+        try:
+            self.rescan()
+        except (OSError, ValueError, IndexError):
+            self.blind = mono()  # a device we can't watch: never call it idle
+        for name, fd in list(self.fds.items()):
+            try:
+                while True:
+                    data = os.read(fd, self.EVENT.size * 256)
+                    if not data:
+                        break
+                    for sec, usec, kind, _code, value in self.EVENT.iter_unpack(data):
+                        t = sec + usec / 1e6
+                        self.last_input = max(self.last_input or 0, t)
+                        if kind == self.EV_KEY and value == 1:
+                            self.last_press = max(self.last_press or 0, t)
+            except BlockingIOError:
+                pass
+            except OSError:  # unplugged, or its driver was reloaded
+                os.close(fd)
+                del self.fds[name]
+                self.blind = mono()
+
+    def idle_for(self):
+        """Seconds without any input, as far as we can be sure."""
+        return mono() - max(self.last_input or 0, self.blind)
+
+
 class Daemon:
+    IDLE_LOCK = 45  # no input for this long before a lock: nobody locked it by hand
+    TOUCH_VALID = 10  # seconds a press waits for a strong enough watch reading
+    inputs = None  # InputTimes when unlock_after_idle is on
     BT_GRACE = 15  # seconds
     background_link = True  # tests turn this off to drive the link synchronously
 
@@ -834,7 +907,11 @@ class Daemon:
         self.bt_why, self.bt_since = "", None  # what's wrong with Bluetooth, since when
         self.bt_dead = None  # mono() time since when the chip doesn't answer
         self.bt_told, self.bt_noted, self.bt_shown = False, False, None
+        self.hurried_at = None  # mono() time hurry_watch_link last woke the reconnector
         self.steps = 0
+        self.idle_locks = {}  # sid -> mono() time we saw it lock from inactivity, you still here
+        if cfg["unlock_after_idle"]:
+            self.inputs = InputTimes()
         if cfg["distance"] == "ble":
             self.ble = BleRssi(cfg["device"])
             self.disc = DiscoveryKeeper()
@@ -1091,6 +1168,8 @@ class Daemon:
             if not self.sessions_unknown:
                 log("cannot read the session list")
             self.sessions_unknown = True  # keep the last known sessions
+            if self.inputs:
+                self.idle_locks.clear()
             return
         missed, self.sessions_unknown = self.sessions_unknown, False
         if self.sessions is None or missed:
@@ -1106,7 +1185,11 @@ class Daemon:
                                                "No password was used. Not you? Run: proximity-unlock disable"))
                 else:
                     self.stamp_password(f"new session {sid}", now)
+            elif locked and not self.sessions[sid]:
+                self.note_lock(sid)
             elif self.sessions[sid] and not locked:
+                if self.inputs and self.idle_locks.pop(sid, None) and sid not in self.our_unlocks:
+                    log(f"password used after an idle lock: {self.blocker or 'no press seen yet'}")
                 t = self.our_unlocks.pop(sid, None)
                 if t is None or now - t > 30:
                     self.stamp_password(f"session {sid} unlocked", now)
@@ -1118,10 +1201,46 @@ class Daemon:
         log(f"password authentication observed ({why})")
         write_atomic(LAST_PASSWORD_FILE, f"{int(now)}\n")
 
-    def do_unlock(self, now, rssi):
+    def note_lock(self, sid):
+        """A session just locked. Remember it if nobody touched anything for a
+        while before that (the idle timer did it) and you're still here."""
+        if not self.inputs:
+            return
+        self.inputs.poll()
+        idle = self.inputs.idle_for()
+        if idle < self.IDLE_LOCK:
+            log(f"session {sid} locked by hand (input {idle:.0f}s before): opens when you've been away, or by password")
+        elif self.present:
+            log(f"session {sid} locked after {idle:.0f}s without input: the first press opens it while the watch is near")
+            self.idle_locks[sid] = mono()
+
+    def check_idle_unlock(self, near, ok, rssi, now):
+        """Opens an idle-locked session on the first press, if this very sample
+        says the watch is near and unlocked. If you leave in between, the
+        normal rule (come back after being away) takes over."""
+        if not self.inputs:
+            return
+        self.inputs.poll()  # every step, so the buffers don't go stale
+        self.idle_locks = {s: t for s, t in self.idle_locks.items() if (self.sessions or {}).get(s)}
+        if not self.present:
+            self.idle_locks.clear()
+        press = self.inputs.last_press
+        if not self.idle_locks or press is None or mono() - press > self.TOUCH_VALID:
+            return
+        # The iPhone doesn't count here: it may be lying next to the laptop.
+        if not (near and ok and self.dist_src == "watch" and self.watch.unlocked(60)[0] is True):
+            return
+        sids = [s for s, t in self.idle_locks.items() if press > t]
+        if sids and self.cfg["unlock_session"] and not kill_switch_on(self.cfg["user"]):
+            log("pressed after an idle lock, watch near")
+            self.do_unlock(now, rssi, sids)
+            for s in sids:
+                del self.idle_locks[s]
+
+    def do_unlock(self, now, rssi, only=None):
         unlocked = []
         for sid, locked in (self.sessions or {}).items():
-            if locked:
+            if locked and (only is None or sid in only):
                 log(f"unlocking session {sid}")
                 self.our_unlocks[sid] = now
                 run(["loginctl", "unlock-session", sid])
@@ -1165,6 +1284,7 @@ class Daemon:
         log(f"resumed after {gap:.0f}s asleep")
         self.resumed_at, self.blocker_logged = mono(), None
         self.steps = 0  # re-check LE discovery in this step
+        self.idle_locks = {}
         self.bt_since, self.bt_shown = None, None  # the driver may still be coming back
         for key in list(rssi_doubt) + [(self.cfg["device"], 0)]:
             rssi_doubt[key] = awake()
@@ -1218,6 +1338,27 @@ class Daemon:
             self.pending_notes.append((now, now + 60, "Bluetooth isn't working",
                                        f"No unlocking by proximity until it's back ({why})."))
 
+    def hurry_watch_link(self):
+        """Back after a while: the first strong advertisement from the watch
+        says it's in range, so reconnect its link now instead of at the next
+        15 s retry. Strong means near enough to unlock, so a watch resting
+        across the room doesn't keep the radio busy. At most once per 30 s,
+        and only while away. This only speeds up getting readings; it never
+        counts as near by itself."""
+        if self.present or not hasattr(self.link_keeper, "wake"):
+            return
+        now, last = mono(), self.watch.last()
+        link = getattr(self.watch, "link_last", None)
+        if link is not None and now - link < 5:
+            return  # link is up
+        if last is None or now - last[0] > 5 or last[1] < self.cfg["watch_rssi_threshold"]:
+            return
+        if self.hurried_at is not None and now - self.hurried_at < 30:
+            return
+        self.hurried_at = now
+        log(f"watch heard ({last[1]} dBm): reconnecting its link now")
+        self.link_keeper.wake()
+
     def step(self):
         now, elapsed = self.now(), self.elapsed()
         self.check_resume()
@@ -1237,11 +1378,13 @@ class Daemon:
             # Also forget "seen away": turning the switch off at the desk mustn't
             # unlock, even if you were away when it was turned on.
             self.present, self.seen_away = False, False
+            self.idle_locks = {}
             self.forget_link()
             write_atomic(STATE_FILE, f"denied {int(now)} disabled\n")
             return
         near, rssi, far = self.sample()
         self.prev_far = far
+        self.hurry_watch_link()
         edge = self.update_presence(near, far, elapsed)
         self.log_blocker()
         self.check_bluetooth(now)
@@ -1267,6 +1410,7 @@ class Daemon:
             self.do_unlock(now, rssi)
         elif edge and not ok:
             log(f"near but not unlocking: {reason}")
+        self.check_idle_unlock(near, ok, rssi, now)
         self.flush_notes(now)
 
     def next_interval(self):
