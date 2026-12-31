@@ -137,6 +137,9 @@ def read_config(path):
         sys.exit("watch_identity needs watch_device")
     if cfg["unlock_after_idle"] and not cfg["watch_device"]:
         sys.exit("unlock_after_idle needs watch_device")
+    if cfg["unlock_after_idle"] and cfg["interval"] > 3:
+        # In a longer gap the screen could be opened and locked by hand unseen.
+        sys.exit("unlock_after_idle needs interval = 3 or less")
     if cfg["watch_device"] and cfg["distance"] != "ble":
         sys.exit("watch_device needs distance = ble")
     if not MAC_RE.match(cfg["device"]):

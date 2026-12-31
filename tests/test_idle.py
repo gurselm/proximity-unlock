@@ -248,6 +248,9 @@ def exits(**k):
     try: conf(**k)
     except SystemExit as e: return str(e)
 check("the setting needs a watch", "needs watch_device" in (exits(watch_device="") or ""))
+check("...and an interval of 3 s or less, or a lock by hand could be missed",
+      "interval" in (exits(interval="3.5") or "") and exits(interval="3") is None
+      and exits(interval="30", unlock_after_idle="no") is None)
 check("off unless turned on", not p.load_config(os.path.join(HERE, "conf_watch"))["unlock_after_idle"])
 p.fcntl.ioctl = real.ioctl
 sys.exit(0 if all(ok) else 1)
