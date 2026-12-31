@@ -53,15 +53,20 @@ from that connection's signal. It's weaker than the default:
 - the "unlocked" flag is an unencrypted advertisement, so a skilled thief with your
   locked watch could fake it.
 
-**Idle lock (`unlock_after_idle = yes`, off by default, needs the watch):** normally the
-screen only opens when you come back after being away. With this on, a screen that locked
-by itself while you stayed next to it opens on the first key press, click or touch, if
-the watch is near and unlocked at that moment.
+**Idle lock (`unlock_after_idle = yes`, experimental, off by default, needs the watch):**
+normally the screen only opens when you come back after being away. With this on, a screen
+that locked by itself while you stayed next to it opens on the first key press, click or
+touch, if the watch is near (readings from the last `ble_window_seconds`) and was seen
+unlocked within the last minute. Covered by tests with fake input devices; not yet
+confirmed on a real keyboard.
 
 - "By itself" means there was no input for 45 seconds before the lock. A screen you lock
   with the keyboard, mouse or lid stays locked. A lock command sent some other way (over
   SSH, from a script) looks like an idle lock.
 - Anyone who touches the laptop while you're right next to it opens it too.
+- Press one key and wait a second. If you start typing your password, the screen may open
+  halfway, and the rest goes to whatever window is in front.
+- If you have several sessions that locked by themselves, one press opens them all.
 - To know this, the daemon reads the time of input events. It never looks at which key
   was pressed.
 

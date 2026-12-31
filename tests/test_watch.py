@@ -206,19 +206,27 @@ d = p.Daemon(cfg, now=lambda: clock[0]); link[0] = True
 go(6, None, adv=-40)
 check("watch_identity off -> watch alone never counts", not d.present and d.watch_link is None)
 
-# first strong advertisement after an absence wakes the reconnector
+# first strong advertisement after an absence wakes the reconnector; runs step()
 from types import SimpleNamespace as NS
-def hurry(present=False, rssi=-51, age=1, link_age=None, hurried=None):
-    h, woke, t = p.Daemon.__new__(p.Daemon), [], p.mono()
-    h.present, h.cfg = present, {"watch_rssi_threshold": -52, "watch_away_threshold": -58}
-    h.hurried_at = None if hurried is None else t - hurried
-    h.link_keeper = NS(wake=lambda: woke.append(1))
-    h.watch = NS(last=lambda: None if rssi is None else (t - age, rssi),
-                 link_last=None if link_age is None else t - link_age)
-    h.hurry_watch_link(); h.hurry_watch_link()
-    return len(woke)
-check("strong advertisement while away -> reconnects now, once", hurry(link_age=4261) == 1)
-check("...again after 30 s", hurry(hurried=31) == 1 and hurry(hurried=10) == 0)
-check("no hurry when present, link up, weak, old or never heard",
-      not any([hurry(present=True), hurry(link_age=1), hurry(rssi=-54), hurry(age=9), hurry(rssi=None)]))
+real_link_check, linkup, woke = p.le_link_encrypted, [False], []
+p.le_link_encrypted = lambda mac, **k: linkup[0]
+def hurry(seconds, rssi=-40, age=0, up=False, unsupported=False, back_at=None):
+    d = p.Daemon(cfg, now=lambda: clock[0]); secure[0] = False; linkup[0] = up; woke.clear()
+    d.link_keeper = NS(wake=lambda: woke.append(t), unsupported=unsupported)
+    d.watch.last = lambda: None if rssi is None else (p.mono() - age, rssi)
+    skew = [0.0]; real_mono = p.mono; p.mono = lambda: real_mono() + skew[0]
+    try:
+        for t in range(seconds):
+            if back_at == t: d.present = True; d.hurry_watch_link(); d.present = False
+            d.step(); skew[0] += 1; clock[0] += 1
+    finally: p.mono = real_mono
+    return list(woke)
+check("strong advertisement while away -> reconnects now, once", hurry(20) == [0])
+check("still not near -> waits longer each time", hurry(800) == [0, 30, 90, 390, 690])
+check("...and starts over once you've been near", hurry(450, back_at=400) == [0, 30, 90, 390, 420])
+check("link already up -> nothing to hurry", hurry(60, up=True) == [])
+check("BlueZ can't reconnect it -> no hurry", hurry(60, unsupported=True) == [])
+check("weak, old or never heard -> no hurry",
+      hurry(60, rssi=cfg["watch_rssi_threshold"] - 1) == hurry(60, age=9) == hurry(60, rssi=None) == [])
+p.le_link_encrypted = real_link_check
 sys.exit(0 if all(ok) else 1)
