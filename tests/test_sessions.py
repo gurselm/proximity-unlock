@@ -30,6 +30,7 @@ for name, answers, want in (
 p.graphical_sessions = lambda u: None if sess is None else dict(sess)
 d = p.Daemon.__new__(p.Daemon)
 d.cfg, d.sessions, d.sessions_unknown = {"user": "tester"}, None, False
+d.idle_locks, d.listed_at = {}, None
 d.our_unlocks, d.pending_notes, d.present, d.readings_note = {}, [], True, []
 stamps = []; d.stamp_password = lambda why, now: stamps.append(why)
 d.track_sessions(0); sess = None; d.track_sessions(2)

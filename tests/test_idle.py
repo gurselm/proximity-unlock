@@ -150,6 +150,40 @@ go(d, 100, 5); event("event1", KEY, 1); lock(); go(d, 60); tap(d)
 check("a keyboard that got an ignored device's name is watched", not opened)
 plug("event1", wanted=False)
 
+# --- idle lock, then opened with a password and locked by hand, while we were stuck
+def stuck(name, before_lock, after_lock, where):
+    d = start(); idle_lock(d)
+    def busy():
+        clock[0] += 20; touch(); clock[0] += before_lock; touch(); clock[0] += after_lock
+    if where == "list": d.steps = 0; d.disc = NS(ensure=lambda: busy() or True, error=None)
+    else:
+        usual = d.sample
+        d.sample = lambda: busy() or usual()
+    clock[0] += 1; d.step()
+    if where == "list": d.disc = None
+    else: d.sample = usual
+    at_once = list(opened); go(d, 20); tap(d)
+    check(f"opened and locked by hand while stuck {name} -> stays locked", not at_once and not opened)
+stuck("before the session list, just now", 5, 3, "list")
+stuck("before the session list, a while ago", 5, 25, "list")
+stuck("after the session list, just now", 5, 3, "sample")
+stuck("after the session list, a while ago", 5, 25, "sample")
+d = start(); idle_lock(d); d.stamp_password = lambda *a: 1 / 0
+sess = {"1": False, "3": False}  # the failing one comes first
+try: go(d, 1)
+except ZeroDivisionError: pass
+del d.stamp_password; touch(); lock(); go(d, 20); tap(d)
+check("a missed unlock, then locked by hand -> the old idle lock is gone", not opened)
+
+# --- a password use that can't be saved is saved later, with its own time
+d = start(); lock(); go(d, 5); real_write = p.write_atomic
+def full(path, *a):
+    if path == p.LAST_PASSWORD_FILE: raise OSError(28, "No space left on device")
+    real_write(path, *a)
+p.write_atomic = full; sess["3"] = False; clock[0] += 1; d.step(); used = int(clock[0]); go(d, 30)
+said = sum("can't save" in m for m in logs); p.write_atomic = real_write; go(d, 2)
+check("password time not saved -> says so once, saves it later", said == 1 and p.read_ts(p.LAST_PASSWORD_FILE) == used)
+
 # --- InputTimes itself
 it = p.InputTimes(); t = clock[0]
 check("opens only devices with keys or the lid, on the boot clock",
@@ -181,6 +215,18 @@ check("fds are closed again", len({fd for _n, fd in it.devices.values() if fd is
 before = len(os.listdir("/proc/self/fd"))
 for _ in range(20): it.reset(); it.poll()
 check("no fd leak over 20 resets", len(os.listdir("/proc/self/fd")) == before)
+plug("event3"); plug("event4"); real_wanted = p.InputTimes.wanted
+def broken(self, n):
+    if n == "event3": raise ValueError("bad capabilities")
+    return real_wanted(self, n)
+p.InputTimes.wanted = broken; it.reset(); logs.clear()
+for _ in range(20): clock[0] += 60; it.poll()
+check("a device we can't watch -> says so once, watches the others, never idle",
+      sum("event3" in m for m in logs) == 1 and it.devices["event4"][1] is not None and it.idle_at(clock[0]) == 0)
+p.InputTimes.wanted = real_wanted
+for n in ("event3", "event4"): os.unlink(os.path.join(DEV, n))
+it.poll(); clock[0] += 500; it.poll(); plug("event1", wanted=False); it.poll()
+check("an audio jack coming or going doesn't matter", it.idle_at(clock[0]) == 500)
 def refuse(*a): raise OSError(22, "Invalid argument")
 def no_clock(): it.reset(); p.fcntl.ioctl = refuse; it.poll()
 check("a device that refuses the clock -> not known to be idle, no fd leak",

@@ -814,6 +814,7 @@ class InputTimes:
         self.last_input = None  # mono() time of anything at all, movement too
         self.last_press = None  # mono() time of a key press, click or touch
         self.blind = mono()  # nothing is known from before this
+        self.trouble = {}  # name -> error already logged
         self.poll()
 
     def wanted(self, name):
@@ -829,8 +830,8 @@ class InputTimes:
 
     def drop(self, name):
         _node, fd = self.devices.pop(name)
-        self.blind = mono()
-        if fd is not None:
+        if fd is not None:  # one we don't need coming or going hides nothing
+            self.blind = mono()
             try:
                 os.close(fd)
             except OSError:
@@ -844,33 +845,50 @@ class InputTimes:
         self.blind = mono()
 
     def rescan(self):
-        found = {n: self.node(os.stat(os.path.join(self.folder, n)))
-                 for n in os.listdir(self.folder) if n.startswith("event")}
-        for name in list(self.devices):
-            if self.devices[name][0] != found.get(name):
-                self.drop(name)
-        for name in set(found) - set(self.devices):
-            self.blind = mono()
-            path, fd = os.path.join(self.folder, name), None
+        names = [n for n in os.listdir(self.folder) if n.startswith("event")]
+        for name in set(self.devices) - set(names):
+            self.drop(name)
+        for name in names:
             try:
-                if self.wanted(name):
-                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-                    fcntl.ioctl(fd, self.SET_CLOCK, struct.pack("i", time.CLOCK_BOOTTIME))
-                # Still the device that was looked up above?
-                if self.node(os.stat(path)) != found[name] or (
-                        fd is not None and self.node(os.fstat(fd)) != found[name]):
-                    raise OSError(f"{name} changed")
-            except BaseException:
-                if fd is not None:
-                    os.close(fd)
-                raise
-            self.devices[name] = found[name], fd
+                self.watch(name)
+                self.trouble.pop(name, None)
+            except (OSError, ValueError, IndexError) as e:
+                self.cannot(name, e)
+
+    def cannot(self, name, e):
+        """There's a device we can't watch: never call it idle."""
+        self.blind = mono()
+        if self.trouble.get(name) != str(e):
+            self.trouble[name] = str(e)
+            log(f"can't watch input device {name} ({e}): idle unlock is off until that works")
+
+    def watch(self, name):
+        path, fd = os.path.join(self.folder, name), None
+        node = self.node(os.stat(path))
+        if name in self.devices:
+            if self.devices[name][0] == node:
+                return
+            self.drop(name)
+        try:
+            if self.wanted(name):
+                self.blind = mono()
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                fcntl.ioctl(fd, self.SET_CLOCK, struct.pack("i", time.CLOCK_BOOTTIME))
+            # Still the device that was looked up above?
+            if self.node(os.stat(path)) != node or (fd is not None and self.node(os.fstat(fd)) != node):
+                raise OSError("replaced just now")
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            raise
+        self.devices[name] = node, fd
 
     def poll(self):
         try:
             self.rescan()
-        except (OSError, ValueError, IndexError):
-            self.blind = mono()  # a device we can't watch: never call it idle
+            self.trouble.pop(self.folder, None)
+        except OSError as e:
+            self.cannot(self.folder, e)
         for name, (_node, fd) in list(self.devices.items()):
             if fd is None:
                 continue
@@ -899,7 +917,9 @@ class InputTimes:
 
 class Daemon:
     IDLE_LOCK = 45  # no input for this long before a lock: nobody locked it by hand
+    LIST_SLACK = 3  # seconds a session list may be late and still tell us everything
     TOUCH_VALID = 10  # seconds a press waits for a strong enough watch reading
+    stamp_due = stamp_error = None  # time of a password use that isn't saved yet
     HURRY_AGAIN = 30, 30, 60, 300  # seconds to wait after 0, 1, 2, 3 or more hurried reconnects
     hurries = 0  # hurried reconnects since you were last near
     inputs = None  # InputTimes when unlock_after_idle is on
@@ -1218,6 +1238,9 @@ class Daemon:
         # not be looked at again later, with a newer listed_at.
         before, self.sessions = self.sessions, cur
         listed_at, self.listed_at = self.listed_at, asked
+        if self.idle_locks and (listed_at is None or asked - listed_at > self.cfg["interval"] + self.LIST_SLACK):
+            # Long enough to be opened and locked by hand without us seeing it.
+            self.idle_locks.clear()
         for sid, locked in cur.items():
             if sid not in before:
                 pam = read_ts(PAM_LOGIN_FILE)
@@ -1240,7 +1263,20 @@ class Daemon:
 
     def stamp_password(self, why, now):
         log(f"password authentication observed ({why})")
-        write_atomic(LAST_PASSWORD_FILE, f"{int(now)}\n")
+        self.stamp_due = int(now)
+        self.write_stamp()
+
+    def write_stamp(self):
+        """Also called every step, to try again after e.g. a full disk."""
+        if self.stamp_due is None:
+            return
+        try:
+            write_atomic(LAST_PASSWORD_FILE, f"{self.stamp_due}\n")
+            self.stamp_due = self.stamp_error = None
+        except OSError as e:
+            if self.stamp_error != str(e):
+                log(f"can't save the time of your password ({e}): trying again")
+            self.stamp_error = str(e)
 
     def note_lock(self, sid, unlocked_at):
         """A session just locked. Remember it if the idle timer did it and
@@ -1249,6 +1285,7 @@ class Daemon:
         to then counts, not how long we took to notice the lock."""
         if not self.inputs:
             return
+        self.idle_locks.pop(sid, None)
         self.inputs.poll()
         idle = -1 if unlocked_at is None else self.inputs.idle_at(unlocked_at)
         if idle < self.IDLE_LOCK:
@@ -1269,6 +1306,11 @@ class Daemon:
             self.idle_locks.clear()
         press = self.inputs.last_press
         if not self.idle_locks or press is None or mono() - press > self.TOUCH_VALID:
+            return
+        # Same after a delay within this step: that press may have been typing a
+        # password, and the screen may be locked by hand since.
+        if self.listed_at is None or mono() - self.listed_at > self.LIST_SLACK:
+            self.idle_locks.clear()
             return
         # The iPhone doesn't count here: it may be lying next to the laptop.
         if not (near and ok and self.dist_src == "watch" and self.watch.unlocked(60)[0] is True):
@@ -1420,6 +1462,7 @@ class Daemon:
             self.disc_ok = ok
         self.steps += 1
         self.track_sessions(now)
+        self.write_stamp()
         if kill_switch_on(self.cfg["user"]):
             self.link.close()
             # Also forget "seen away": turning the switch off at the desk mustn't
