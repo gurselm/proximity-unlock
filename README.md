@@ -61,9 +61,10 @@ unlocked within the last minute. Covered by tests with fake input devices; not y
 confirmed on a real keyboard.
 
 - "By itself" means there was no input for 45 seconds before the lock, so set the screen
-  lock to at least 45 seconds plus `idle_interval`. `interval` can't be over 3. A screen you lock with the keyboard,
-  mouse or lid stays locked until you come back after being away. A lock command sent some other way (over
-  SSH, from a script) looks like an idle lock.
+  lock to at least 45 seconds plus `idle_interval`. `interval` can't be over 3. A screen
+  you lock with the keyboard, mouse or lid stays locked until you come back after being
+  away. A lock command sent some other way (over SSH, from a script) looks like an idle
+  lock.
 - Anyone who touches the laptop while you're right next to it opens it too.
 - Press one key and wait a second. If you start typing your password, the screen may open
   halfway, and the rest goes to whatever window is in front.

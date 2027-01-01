@@ -640,6 +640,10 @@ class LinkKeeper:
 class DiscoveryKeeper:
     """Keeps a BlueZ LE discovery session open so advertisements are reported."""
 
+    # Seconds per call. The main loop waits for this, and right after a resume
+    # bluetoothd may not answer at all; D-Bus itself would wait 25 s.
+    PATIENCE = 2
+
     def __init__(self):
         self.bus = None
         self.error = None
@@ -649,13 +653,15 @@ class DiscoveryKeeper:
             import dbus
             if self.bus is None:
                 self.bus = dbus.SystemBus()
-            obj = self.bus.get_object("org.bluez", "/org/bluez/hci0")
+            # introspect=False: that would be one more call, without a time limit
+            obj = self.bus.get_object("org.bluez", "/org/bluez/hci0", introspect=False)
             props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
-            if props.Get("org.bluez.Adapter1", "Discovering"):
+            if props.Get("org.bluez.Adapter1", "Discovering", timeout=self.PATIENCE):
                 return True
             ad = dbus.Interface(obj, "org.bluez.Adapter1")
-            ad.SetDiscoveryFilter({"Transport": "le", "DuplicateData": dbus.Boolean(True)})
-            ad.StartDiscovery()
+            le_only = dbus.Dictionary({"Transport": "le", "DuplicateData": dbus.Boolean(True)}, signature="sv")
+            ad.SetDiscoveryFilter(le_only, timeout=self.PATIENCE)
+            ad.StartDiscovery(timeout=self.PATIENCE)
             self.error = None
             return True
         except Exception as e:  # bluetoothd restarting, adapter off, ...
